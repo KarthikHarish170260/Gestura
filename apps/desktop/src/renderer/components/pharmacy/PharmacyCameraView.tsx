@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { AlertCircle, Eye, EyeOff, Sun, RefreshCw } from 'lucide-react';
 import { FilesetResolver, HandLandmarker, PoseLandmarker } from '@mediapipe/tasks-vision';
 import { PharmacyHoldGater, StateMachineOutput, RecognitionState } from '../../recognition/PharmacyHoldGater';
-import { classifySignGesture } from '../../recognition/spatialSignClassifier';
+import { classifyPharmacySignGesture, KinematicsContext } from '../../recognition/spatialSignClassifier';
 import { RawLandmark } from '../../workers/visionWorker';
 
 interface PharmacyCameraViewProps {
@@ -35,10 +35,11 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
     topGuesses: [],
   });
 
-  const holdGaterRef = useRef<PharmacyHoldGater>(new PharmacyHoldGater(10, 6, 0.60));
+  const holdGaterRef = useRef<PharmacyHoldGater>(new PharmacyHoldGater(10, 6, 0.72, 0.45, 850));
   const handLandmarkerRef = useRef<HandLandmarker | null>(null);
   const poseLandmarkerRef = useRef<PoseLandmarker | null>(null);
   const animationFrameId = useRef<number | null>(null);
+  const [liveCandidate, setLiveCandidate] = useState<{ gloss: string; confidence: number } | null>(null);
 
   // 1. Initialize MediaPipe Live AI Landmarkers from local models/wasm
   useEffect(() => {
@@ -84,9 +85,9 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
                 baseOptions: { modelAssetPath: p, delegate },
                 runningMode: 'VIDEO',
                 numHands: 2,
-                minHandDetectionConfidence: 0.25,
-                minHandPresenceConfidence: 0.25,
-                minTrackingConfidence: 0.25,
+                minHandDetectionConfidence: 0.42,
+                minHandPresenceConfidence: 0.42,
+                minTrackingConfidence: 0.42,
               });
               if (handLm) break;
             } catch {
@@ -116,9 +117,9 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
               poseLm = await PoseLandmarker.createFromOptions(vision, {
                 baseOptions: { modelAssetPath: p, delegate },
                 runningMode: 'VIDEO',
-                minPoseDetectionConfidence: 0.25,
-                minPosePresenceConfidence: 0.25,
-                minTrackingConfidence: 0.25,
+                minPoseDetectionConfidence: 0.38,
+                minPosePresenceConfidence: 0.38,
+                minTrackingConfidence: 0.38,
               });
               if (poseLm) break;
             } catch {
@@ -195,6 +196,50 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
       right: null as RawLandmark[] | null,
       pose: null as RawLandmark[] | null,
       hasHands: false,
+    };
+
+    const wristHistory: Array<{ x: number; y: number }> = [];
+    const smoothHandPts = (
+      prev: RawLandmark[] | null,
+      next: RawLandmark[] | null,
+      alpha = 0.65
+    ): RawLandmark[] | null => {
+      if (!next) return null;
+      if (!prev || prev.length !== next.length) return next;
+      return next.map((p, i) => ({
+        x: prev[i].x * (1 - alpha) + p.x * alpha,
+        y: prev[i].y * (1 - alpha) + p.y * alpha,
+        z: (prev[i].z ?? 0) * (1 - alpha) + (p.z ?? 0) * alpha,
+      }));
+    };
+
+    const computeKinematics = (domWrist: RawLandmark | undefined): KinematicsContext => {
+      if (!domWrist) {
+        wristHistory.length = 0;
+        return { dx: 0, dy: 0, oscillationX: 0, oscillationY: 0, speed: 0 };
+      }
+      wristHistory.push({ x: domWrist.x, y: domWrist.y });
+      if (wristHistory.length > 8) wristHistory.shift();
+      if (wristHistory.length < 2) {
+        return { dx: 0, dy: 0, oscillationX: 0, oscillationY: 0, speed: 0 };
+      }
+      const first = wristHistory[0];
+      const last = wristHistory[wristHistory.length - 1];
+      let pathX = 0;
+      let pathY = 0;
+      for (let i = 1; i < wristHistory.length; i++) {
+        pathX += Math.abs(wristHistory[i].x - wristHistory[i - 1].x);
+        pathY += Math.abs(wristHistory[i].y - wristHistory[i - 1].y);
+      }
+      const dx = last.x - first.x;
+      const dy = last.y - first.y;
+      return {
+        dx,
+        dy,
+        oscillationX: pathX / wristHistory.length,
+        oscillationY: pathY / wristHistory.length,
+        speed: Math.sqrt(dx * dx + dy * dy),
+      };
     };
 
     const drawHand = (ctx: CanvasRenderingContext2D, pts: RawLandmark[], color: string, w: number, h: number) => {
@@ -332,15 +377,37 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
               }
             }
 
-            // Update persistent cached landmarks
-            cachedHands.left = rawLeftHand;
-            cachedHands.right = rawRightHand;
+            // Smooth jitter across consecutive video frames and update persistent cached landmarks
+            const smoothedLeft = smoothHandPts(cachedHands.left, rawLeftHand);
+            const smoothedRight = smoothHandPts(cachedHands.right, rawRightHand);
+            cachedHands.left = smoothedLeft;
+            cachedHands.right = smoothedRight;
             cachedHands.pose = rawPose;
             cachedHands.hasHands = hasAnyHand;
 
-            // Run spatial classifier & update PharmacyHoldGater state machine
+            // Compute kinematics on dominant wrist
+            const activeWrist =
+              smoothedRight && smoothedLeft
+                ? smoothedLeft[0].y < smoothedRight[0].y - 0.08
+                  ? smoothedLeft[0]
+                  : smoothedRight[0]
+                : (smoothedRight ?? smoothedLeft)?.[0];
+            const kinematics = computeKinematics(activeWrist);
+
+            // Run pharmacy-scoped classifier & update PharmacyHoldGater state machine
             if (hasAnyHand) {
-              const recog = classifySignGesture(rawLeftHand, rawRightHand, rawPose, !isMirrored);
+              const recog = classifyPharmacySignGesture(
+                smoothedLeft,
+                smoothedRight,
+                rawPose,
+                !isMirrored,
+                kinematics
+              );
+              setLiveCandidate(
+                recog.candidateGloss !== 'SEARCHING' && !recog.isResting
+                  ? { gloss: recog.candidateGloss, confidence: recog.confidence }
+                  : null
+              );
               const gaterOutput = holdGaterRef.current.update(
                 true,
                 recog.candidateGloss,
@@ -356,6 +423,7 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
                 onConfirmSign(gaterOutput.confirmedGloss);
               }
             } else {
+              setLiveCandidate(null);
               const gaterOutput = holdGaterRef.current.update(false, null, 0, [], now);
               setMachineState(gaterOutput);
               onStateUpdate(gaterOutput);
@@ -484,7 +552,9 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
                 </div>
 
                 <span className="text-sm font-semibold tracking-wide">
-                  {machineState.userMessage}
+                  {machineState.state === 'DETECTING' && liveCandidate
+                    ? `Detecting ${liveCandidate.gloss} — hold steady...`
+                    : machineState.userMessage}
                 </span>
               </div>
             </div>

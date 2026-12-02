@@ -10,6 +10,7 @@ import {
   Play,
   Pause,
   FastForward,
+  Repeat,
 } from 'lucide-react';
 import {
   PHARMACY_SIGNS,
@@ -25,7 +26,7 @@ interface ReplyScreenProps {
 
 const SIGN_MOTION_CUES: Record<string, string> = {
   HELLO: 'Open hand raised near temple, waving outward.',
-  'THANK-YOU': 'Flat palm touches chin and extends forward.',
+  'THANK-YOU': 'Flat palm touches chin and sweeps forward.',
   YES: 'Closed fist nods up and down twice.',
   NO: 'Index, middle, and thumb tap closed twice.',
   HELP: 'Thumbs-up fist lifts upward on flat base palm.',
@@ -40,6 +41,24 @@ const SIGN_MOTION_CUES: Record<string, string> = {
   MORNING: 'Right palm rises up from base arm (sunrise).',
   NIGHT: 'Curved right hand arcs down over base wrist (sunset).',
 };
+
+const CLINICAL_SYNONYM_PATTERNS: Array<{ pattern: RegExp; gloss: string }> = [
+  { pattern: /\b(hello|hi|welcome|good day)\b/i, gloss: 'HELLO' },
+  { pattern: /\b(thank|thanks|thank you|appreciate)\b/i, gloss: 'THANK-YOU' },
+  { pattern: /\b(yes|correct|okay|ok|confirm|sure)\b/i, gloss: 'YES' },
+  { pattern: /\b(no|not|never|avoid|don't|stop)\b/i, gloss: 'NO' },
+  { pattern: /\b(help|doctor|hospital|clinic|emergency|assist)\b/i, gloss: 'HELP' },
+  { pattern: /\b(pain|ache|hurt|hurts|sore|cramp)\b/i, gloss: 'PAIN' },
+  { pattern: /\b(headache|migraine|head pain)\b/i, gloss: 'HEADACHE' },
+  { pattern: /\b(fever|temperature|hot|pyrexia)\b/i, gloss: 'FEVER' },
+  { pattern: /\b(cough|coughing|throat|phlegm|syrup)\b/i, gloss: 'COUGH' },
+  { pattern: /\b(cold|flu|chill|chills|runny nose|sneeze|congestion)\b/i, gloss: 'COLD' },
+  { pattern: /\b(allergy|allergic|rash|itch|itchy|hives|antihistamine)\b/i, gloss: 'ALLERGY' },
+  { pattern: /\b(medicine|medication|tablet|tablets|pill|pills|capsule|dose|dosage|take|after food|prescription)\b/i, gloss: 'MEDICINE' },
+  { pattern: /\b(water|drink|fluid|fluids|hydrate|glass)\b/i, gloss: 'WATER' },
+  { pattern: /\b(morning|breakfast|am|wake|daily)\b/i, gloss: 'MORNING' },
+  { pattern: /\b(night|bedtime|sleep|evening|pm|dinner)\b/i, gloss: 'NIGHT' },
+];
 
 export const ReplyScreen: React.FC<ReplyScreenProps> = ({ onNavigate }) => {
   const { utterances, addUtterance, settings } = useConversationStore();
@@ -61,17 +80,28 @@ export const ReplyScreen: React.FC<ReplyScreenProps> = ({ onNavigate }) => {
   const [clipPlaying, setClipPlaying] = useState(true);
   const [isPaused, setIsPaused] = useState(false);
   const [speed, setSpeed] = useState(1.0);
+  const [loopEnabled, setLoopEnabled] = useState(false);
+  const loopEnabledRef = useRef(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<AvatarEngine | null>(null);
   const recognitionRef = useRef<any>(null);
+  const activeGlossesRef = useRef<string[]>(activeReply.glosses);
 
-  // Initialize 60fps skeletal AvatarEngine on mount
+  useEffect(() => {
+    loopEnabledRef.current = loopEnabled;
+  }, [loopEnabled]);
+
+  useEffect(() => {
+    activeGlossesRef.current = activeReply.glosses;
+  }, [activeReply.glosses]);
+
+  // Initialize 60fps Volumetric Clinical AvatarEngine on mount
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.width = 640;
-    canvas.height = 520;
+    canvas.width = 800;
+    canvas.height = 640;
 
     try {
       const engine = new AvatarEngine(canvas);
@@ -84,6 +114,10 @@ export const ReplyScreen: React.FC<ReplyScreenProps> = ({ onNavigate }) => {
         }));
       });
       engine.onSequenceComplete(() => {
+        if (loopEnabledRef.current && activeGlossesRef.current.length > 0) {
+          engine.setGlossSequence(activeGlossesRef.current);
+          return;
+        }
         setClipPlaying(false);
         setIsPaused(false);
       });
@@ -108,10 +142,8 @@ export const ReplyScreen: React.FC<ReplyScreenProps> = ({ onNavigate }) => {
     engine.setGlossSequence(activeReply.glosses);
   }, [activeReply.glosses, activeReply.playbackId]);
 
-  // Parse glosses from English text ordered by position in sentence
+  // Parse glosses from English text ordered by position of mention using 15-sign clinical dictionary
   const parseGlossesFromText = (text: string): string[] => {
-    const upper = text.toUpperCase();
-
     const quick = PHARMACY_QUICK_PHRASES.find(
       (q) => q.text.toLowerCase() === text.trim().toLowerCase()
     );
@@ -120,6 +152,9 @@ export const ReplyScreen: React.FC<ReplyScreenProps> = ({ onNavigate }) => {
     }
 
     const hits: Array<{ gloss: string; pos: number }> = [];
+    const upper = text.toUpperCase();
+
+    // Direct vocabulary matches
     PHARMACY_SIGNS.forEach((s) => {
       const candidates = [s.gloss, s.label.toUpperCase(), s.spokenText.toUpperCase()];
       let bestPos = -1;
@@ -131,6 +166,14 @@ export const ReplyScreen: React.FC<ReplyScreenProps> = ({ onNavigate }) => {
       }
       if (bestPos !== -1) {
         hits.push({ gloss: s.gloss, pos: bestPos });
+      }
+    });
+
+    // Clinical phrase / synonym matches
+    CLINICAL_SYNONYM_PATTERNS.forEach(({ pattern, gloss }) => {
+      const m = pattern.exec(text);
+      if (m) {
+        hits.push({ gloss, pos: m.index });
       }
     });
 
@@ -344,7 +387,7 @@ export const ReplyScreen: React.FC<ReplyScreenProps> = ({ onNavigate }) => {
         </div>
       </div>
 
-      {/* 3. Reply Display Area: 28px+ text, gloss sequence, live 60fps sign avatar */}
+      {/* 3. Reply Display Area: 28px+ text, gloss sequence, Volumetric 60fps Sign Avatar */}
       <div className="bg-white p-8 rounded-3xl border border-[#E2E8F0] shadow-sm mb-6">
         <div className="flex items-center justify-between mb-4">
           <span className="text-xs font-bold uppercase tracking-wider text-[#0F766E] bg-[#0F766E]/10 px-3 py-1 rounded-full">
@@ -404,17 +447,17 @@ export const ReplyScreen: React.FC<ReplyScreenProps> = ({ onNavigate }) => {
           </div>
         </div>
 
-        {/* Live 60fps Sign Avatar Player + Controls */}
-        <div className="flex flex-col sm:flex-row items-stretch gap-6 p-6 rounded-2xl bg-[#FAFAF7] border border-[#E2E8F0]">
-          {/* Animated Skeletal Avatar Stage */}
-          <div className="w-full sm:w-72 shrink-0 rounded-2xl bg-[#0F172A] border border-slate-800 shadow-md overflow-hidden flex flex-col">
-            <div className="relative flex-1 min-h-[220px] flex items-center justify-center">
+        {/* Live 60fps Volumetric Sign Avatar Player + Controls */}
+        <div className="flex flex-col md:flex-row items-stretch gap-6 p-6 rounded-2xl bg-[#FAFAF7] border border-[#E2E8F0]">
+          {/* Animated Clinical Avatar Stage */}
+          <div className="w-full md:w-[360px] shrink-0 rounded-2xl bg-[#0B1324] border border-slate-800 shadow-lg overflow-hidden flex flex-col">
+            <div className="relative flex-1 min-h-[280px] flex items-center justify-center">
               <canvas
                 ref={canvasRef}
                 aria-label={`Animated sign demonstration for ${currentSignConfig?.label || currentGloss}`}
                 className="w-full h-full object-contain block"
               />
-              <div className="absolute top-3 left-3 flex items-center gap-1.5 rounded-full bg-slate-900/85 px-2.5 py-1 border border-teal-500/40 backdrop-blur">
+              <div className="absolute top-3 left-3 flex items-center gap-1.5 rounded-full bg-slate-900/85 px-3 py-1 border border-teal-400/40 backdrop-blur">
                 <span
                   className={`w-2 h-2 rounded-full ${
                     clipPlaying && !isPaused ? 'bg-teal-400 animate-pulse' : 'bg-slate-400'
@@ -424,10 +467,13 @@ export const ReplyScreen: React.FC<ReplyScreenProps> = ({ onNavigate }) => {
                   {currentSignConfig?.label || currentGloss}
                 </span>
               </div>
+              <div className="absolute top-3 right-3 rounded-full bg-slate-900/80 px-2.5 py-0.5 text-[10px] font-mono text-slate-300 border border-slate-700/70">
+                {activeReply.activeClipIndex + 1}/{activeReply.glosses.length}
+              </div>
             </div>
 
             {/* Compact Player Controls Bar */}
-            <div className="flex items-center justify-between px-3 py-2 bg-slate-900 border-t border-slate-800">
+            <div className="flex items-center justify-between px-3 py-2.5 bg-slate-900 border-t border-slate-800">
               <button
                 type="button"
                 onClick={togglePlayPause}
@@ -447,15 +493,37 @@ export const ReplyScreen: React.FC<ReplyScreenProps> = ({ onNavigate }) => {
                 )}
               </button>
 
-              <button
-                type="button"
-                onClick={cycleSpeed}
-                aria-label={`Playback speed ${speed}x`}
-                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono font-semibold transition-colors"
-              >
-                <FastForward className="w-3.5 h-3.5 text-teal-400" />
-                <span>{speed}x</span>
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextLoop = !loopEnabled;
+                    setLoopEnabled(nextLoop);
+                    if (nextLoop && !clipPlaying) {
+                      handlePlayAgain();
+                    }
+                  }}
+                  aria-label="Toggle loop sequence"
+                  className={`flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors ${
+                    loopEnabled
+                      ? 'bg-teal-600 text-white'
+                      : 'bg-slate-800 hover:bg-slate-700 text-slate-300'
+                  }`}
+                >
+                  <Repeat className="w-3.5 h-3.5" />
+                  <span>Loop</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={cycleSpeed}
+                  aria-label={`Playback speed ${speed}x`}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-mono font-semibold transition-colors"
+                >
+                  <FastForward className="w-3.5 h-3.5 text-teal-400" />
+                  <span>{speed}x</span>
+                </button>
+              </div>
             </div>
           </div>
 

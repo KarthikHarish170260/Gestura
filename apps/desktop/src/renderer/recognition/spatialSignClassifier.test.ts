@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   classifySignGesture,
+  classifyPharmacySignGesture,
   extractHandFeatures,
   KinematicHoldGater,
 } from './spatialSignClassifier';
@@ -269,5 +270,138 @@ describe('KinematicHoldGater Loop Prevention', () => {
       if (res.shouldCommit && res.committedGloss === 'HELP') helpCommitted = true;
     }
     expect(helpCommitted).toBe(true);
+  });
+});
+
+describe('Pharmacy-Scoped 15-Sign Classifier Accuracy', () => {
+  it('classifies PAIN instead of generic I when pointing at chest', () => {
+    const pose = createMockPose();
+    const rightHand = createMockHand({ x: 0.50, y: 0.52 }, { index: true });
+    const res = classifyPharmacySignGesture(null, rightHand, pose, false);
+    expect(res.candidateGloss).toBe('PAIN');
+    expect(res.confidence).toBeGreaterThanOrEqual(0.90);
+  });
+
+  it('classifies FEVER when flat palm is centered over forehead', () => {
+    const pose = createMockPose();
+    const rightHand = createMockHand({ x: 0.50, y: 0.25 }, {
+      thumb: true,
+      index: true,
+      middle: true,
+      ring: true,
+      pinky: true,
+    });
+    const res = classifyPharmacySignGesture(null, rightHand, pose, false);
+    expect(res.candidateGloss).toBe('FEVER');
+    expect(res.confidence).toBeGreaterThanOrEqual(0.90);
+  });
+
+  it('classifies HEADACHE when index points at temple/forehead', () => {
+    const pose = createMockPose();
+    const rightHand = createMockHand({ x: 0.57, y: 0.25 }, { index: true });
+    const res = classifyPharmacySignGesture(null, rightHand, pose, false);
+    expect(res.candidateGloss).toBe('HEADACHE');
+    expect(res.confidence).toBeGreaterThanOrEqual(0.92);
+  });
+
+  it('classifies COUGH when fist is held near mouth', () => {
+    const pose = createMockPose();
+    const rightHand = createMockHand({ x: 0.50, y: 0.30 }, {});
+    const res = classifyPharmacySignGesture(null, rightHand, pose, false);
+    expect(res.candidateGloss).toBe('COUGH');
+    expect(res.confidence).toBeGreaterThanOrEqual(0.90);
+  });
+
+  it('classifies COLD instead of WORK/CAR when two fists are near chest', () => {
+    const pose = createMockPose();
+    const leftHand = createMockHand({ x: 0.42, y: 0.46 }, {});
+    const rightHand = createMockHand({ x: 0.58, y: 0.46 }, {});
+    const res = classifyPharmacySignGesture(leftHand, rightHand, pose, false);
+    expect(res.candidateGloss).toBe('COLD');
+    expect(res.confidence).toBeGreaterThanOrEqual(0.95);
+  });
+
+  it('classifies WATER cleanly even if thumb extends across palm', () => {
+    const pose = createMockPose();
+    const rightHand = createMockHand({ x: 0.52, y: 0.46 }, {
+      thumb: true,
+      index: true,
+      middle: true,
+      ring: true,
+      pinky: false,
+    });
+    const res = classifyPharmacySignGesture(null, rightHand, pose, false);
+    expect(res.candidateGloss).toBe('WATER');
+    expect(res.confidence).toBeGreaterThanOrEqual(0.90);
+  });
+
+  it('classifies MEDICINE when non-dominant is flat palm and dominant is pinching/tapping', () => {
+    const pose = createMockPose();
+    const leftHand = createMockHand({ x: 0.46, y: 0.52 }, {
+      thumb: true,
+      index: true,
+      middle: true,
+      ring: true,
+      pinky: true,
+    });
+    const rightHand = createMockHand({ x: 0.52, y: 0.48 }, { middle: true });
+    const res = classifyPharmacySignGesture(leftHand, rightHand, pose, false);
+    expect(res.candidateGloss).toBe('MEDICINE');
+    expect(res.confidence).toBeGreaterThanOrEqual(0.92);
+  });
+
+  it('classifies MORNING vs NIGHT distinctly using vertical relation & kinematics', () => {
+    const pose = createMockPose();
+    const baseLeft = createMockHand({ x: 0.46, y: 0.54 }, {
+      thumb: true,
+      index: true,
+      middle: true,
+      ring: true,
+      pinky: true,
+    });
+    const risingRight = createMockHand({ x: 0.54, y: 0.42 }, {
+      thumb: true,
+      index: true,
+      middle: true,
+      ring: true,
+      pinky: true,
+    });
+    const morningRes = classifyPharmacySignGesture(baseLeft, risingRight, pose, false, {
+      dx: 0,
+      dy: -0.02,
+      oscillationX: 0,
+      oscillationY: 0,
+      speed: 0.02,
+    });
+    expect(morningRes.candidateGloss).toBe('MORNING');
+
+    const droppingRight = createMockHand({ x: 0.48, y: 0.56 }, {
+      thumb: true,
+      index: true,
+      middle: true,
+      ring: true,
+      pinky: true,
+    });
+    const nightRes = classifyPharmacySignGesture(baseLeft, droppingRight, pose, false, {
+      dx: 0,
+      dy: 0.02,
+      oscillationX: 0,
+      oscillationY: 0,
+      speed: 0.02,
+    });
+    expect(nightRes.candidateGloss).toBe('NIGHT');
+  });
+
+  it('classifies YES (thumbs up) and NO (thumbs down)', () => {
+    const pose = createMockPose();
+    const thumbsUp = createMockHand({ x: 0.58, y: 0.48 }, { thumb: true });
+    expect(classifyPharmacySignGesture(null, thumbsUp, pose, false).candidateGloss).toBe('YES');
+
+    const thumbsDown = createMockHand({ x: 0.58, y: 0.48 }, { thumb: false });
+    // Explicitly point thumb downward below wrist
+    thumbsDown[2] = { x: 0.58, y: 0.52, z: 0 };
+    thumbsDown[3] = { x: 0.58, y: 0.55, z: 0 };
+    thumbsDown[4] = { x: 0.58, y: 0.60, z: 0 };
+    expect(classifyPharmacySignGesture(null, thumbsDown, pose, false).candidateGloss).toBe('NO');
   });
 });
