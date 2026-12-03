@@ -4,11 +4,27 @@ import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import { PharmacyHoldGater, StateMachineOutput, RecognitionState } from '../../recognition/PharmacyHoldGater';
 import { classifyPharmacySignGesture, KinematicsContext } from '../../recognition/spatialSignClassifier';
 import { RawLandmark } from '../../workers/visionWorker';
+import type { WorkerOutMessage } from '../../workers/handVisionWorker';
 
 interface PharmacyCameraViewProps {
   onConfirmSign: (gloss: string) => void;
   onStateUpdate: (stateOutput: StateMachineOutput) => void;
   isMirrored?: boolean;
+}
+
+function lerpLandmarks(
+  current: RawLandmark[] | null,
+  target: RawLandmark[] | null,
+  alpha: number
+): RawLandmark[] | null {
+  if (!target) return null;
+  if (!current || current.length !== target.length || alpha >= 0.99) return target;
+  const inv = 1 - alpha;
+  return target.map((p, i) => ({
+    x: current[i].x * inv + p.x * alpha,
+    y: current[i].y * inv + p.y * alpha,
+    z: (current[i].z ?? 0) * inv + (p.z ?? 0) * alpha,
+  }));
 }
 
 export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
@@ -23,6 +39,7 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [showLandmarks, setShowLandmarks] = useState<boolean>(true);
   const [isLowLight, setIsLowLight] = useState<boolean>(false);
+  const [visionStatus, setVisionStatus] = useState<'loading' | 'ready' | 'fallback'>('loading');
 
   const [machineState, setMachineState] = useState<StateMachineOutput>({
     state: 'NO_HAND',
@@ -34,48 +51,163 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
     topGuesses: [],
   });
 
-  // Fast 2-of-4 frame hold gater with 140ms early unlock when switching signs
-  const holdGaterRef = useRef<PharmacyHoldGater>(new PharmacyHoldGater(4, 2, 0.68, 0.45, 350, true));
-  const handLandmarkerRef = useRef<HandLandmarker | null>(null);
-  const loopTimerRef = useRef<number | null>(null);
+  // Fast 2-of-5 frame hold gater with 140ms early unlock when switching signs
+  const holdGaterRef = useRef<PharmacyHoldGater>(new PharmacyHoldGater(5, 2, 0.65, 0.45, 350, true));
+  const workerRef = useRef<Worker | null>(null);
+  const workerBusyRef = useRef<boolean>(false);
+  const fallbackHandRef = useRef<HandLandmarker | null>(null);
   const [liveCandidate, setLiveCandidate] = useState<{ gloss: string; confidence: number } | null>(null);
 
-  // 1. Initialize ONLY HandLandmarker (eliminates heavy Pose neural net & WebGL context stalls)
+  // Latest target landmarks + 60fps interpolated landmarks
+  const targetHandsRef = useRef<{
+    left: RawLandmark[] | null;
+    right: RawLandmark[] | null;
+    pose: RawLandmark[] | null;
+    hasAnyHand: boolean;
+  }>({ left: null, right: null, pose: null, hasAnyHand: false });
+
+  const wristHistoryRef = useRef<Array<{ x: number; y: number }>>([]);
+  const prevPublishKeyRef = useRef<string>('');
+  const prevCandidateKeyRef = useRef<string>('');
+
+  const computeKinematics = useCallback((domWrist: RawLandmark | undefined): KinematicsContext => {
+    const history = wristHistoryRef.current;
+    if (!domWrist) {
+      history.length = 0;
+      return { dx: 0, dy: 0, oscillationX: 0, oscillationY: 0, speed: 0 };
+    }
+    history.push({ x: domWrist.x, y: domWrist.y });
+    if (history.length > 6) history.shift();
+    if (history.length < 2) {
+      return { dx: 0, dy: 0, oscillationX: 0, oscillationY: 0, speed: 0 };
+    }
+    const first = history[0];
+    const last = history[history.length - 1];
+    let pathX = 0;
+    let pathY = 0;
+    for (let i = 1; i < history.length; i++) {
+      pathX += Math.abs(history[i].x - history[i - 1].x);
+      pathY += Math.abs(history[i].y - history[i - 1].y);
+    }
+    const dx = last.x - first.x;
+    const dy = last.y - first.y;
+    return {
+      dx,
+      dy,
+      oscillationX: pathX / history.length,
+      oscillationY: pathY / history.length,
+      speed: Math.sqrt(dx * dx + dy * dy),
+    };
+  }, []);
+
+  const handleLandmarksUpdate = useCallback(
+    (
+      rawLeftHand: RawLandmark[] | null,
+      rawRightHand: RawLandmark[] | null,
+      rawPose: RawLandmark[] | null,
+      hasAnyHand: boolean,
+      now: number
+    ) => {
+      targetHandsRef.current = {
+        left: rawLeftHand,
+        right: rawRightHand,
+        pose: rawPose,
+        hasAnyHand,
+      };
+
+      const activeWrist =
+        rawRightHand && rawLeftHand
+          ? rawLeftHand[0].y < rawRightHand[0].y - 0.08
+            ? rawLeftHand[0]
+            : rawRightHand[0]
+          : (rawRightHand ?? rawLeftHand)?.[0];
+      const kinematics = computeKinematics(activeWrist);
+
+      let gaterOutput: StateMachineOutput;
+      let cand: { gloss: string; confidence: number } | null = null;
+
+      if (hasAnyHand) {
+        const recog = classifyPharmacySignGesture(
+          rawLeftHand,
+          rawRightHand,
+          rawPose,
+          !isMirrored,
+          kinematics
+        );
+        if (recog.candidateGloss !== 'SEARCHING' && !recog.isResting) {
+          cand = { gloss: recog.candidateGloss, confidence: recog.confidence };
+        }
+        gaterOutput = holdGaterRef.current.update(
+          true,
+          recog.candidateGloss,
+          recog.confidence,
+          recog.topCandidates.map((c) => c.gloss),
+          now
+        );
+      } else {
+        gaterOutput = holdGaterRef.current.update(false, null, 0, [], now);
+      }
+
+      const pctProg = Math.round(gaterOutput.holdProgress * 100);
+      const pctConf = Math.round(gaterOutput.confidence * 100);
+      const nextKey = `${gaterOutput.state}|${gaterOutput.confirmedGloss ?? ''}|${pctProg}|${pctConf}|${gaterOutput.topGuesses.join(',')}`;
+      if (nextKey !== prevPublishKeyRef.current || gaterOutput.shouldCommit) {
+        prevPublishKeyRef.current = nextKey;
+        setMachineState(gaterOutput);
+        onStateUpdate(gaterOutput);
+      }
+
+      const candKey = cand ? `${cand.gloss}|${Math.round(cand.confidence * 100)}` : '';
+      if (candKey !== prevCandidateKeyRef.current) {
+        prevCandidateKeyRef.current = candKey;
+        setLiveCandidate(cand);
+      }
+
+      if (gaterOutput.shouldCommit && gaterOutput.confirmedGloss) {
+        onConfirmSign(gaterOutput.confirmedGloss);
+      }
+    },
+    [computeKinematics, isMirrored, onConfirmSign, onStateUpdate]
+  );
+
+  // 1. Initialize Off-Thread MediaPipe Web Worker (with automatic main-thread fallback)
   useEffect(() => {
     let isCancelled = false;
 
-    async function initHandVision() {
-      try {
-        const wasmUrls = [
-          new URL('./wasm', window.location.href).href.replace(/\/$/, ''),
-          './wasm',
-          '/wasm',
-          'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm',
-        ];
+    const wasmUrls = [
+      new URL('./wasm', window.location.href).href.replace(/\/$/, ''),
+      './wasm',
+      '/wasm',
+      'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm',
+    ];
+    const handModelUrls = [
+      new URL('./models/hand_landmarker.task', window.location.href).href,
+      './models/hand_landmarker.task',
+      '/models/hand_landmarker.task',
+    ];
+    const poseModelUrls = [
+      new URL('./models/pose_landmarker_lite.task', window.location.href).href,
+      './models/pose_landmarker_lite.task',
+      '/models/pose_landmarker_lite.task',
+    ];
 
+    async function initFallbackMainThread() {
+      try {
         let vision: Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>> | null = null;
         for (const url of wasmUrls) {
           try {
             vision = await FilesetResolver.forVisionTasks(url);
             if (vision) break;
           } catch {
-            // try next url
+            // try next
           }
         }
-
         if (!vision || isCancelled) return;
 
-        const handModelPaths = [
-          new URL('./models/hand_landmarker.task', window.location.href).href,
-          './models/hand_landmarker.task',
-          '/models/hand_landmarker.task',
-        ];
-
-        let handLm: HandLandmarker | null = null;
-        for (const p of handModelPaths) {
-          for (const delegate of ['GPU', 'CPU'] as const) {
+        for (const p of handModelUrls) {
+          for (const delegate of ['CPU', 'GPU'] as const) {
             try {
-              handLm = await HandLandmarker.createFromOptions(vision, {
+              const hl = await HandLandmarker.createFromOptions(vision, {
                 baseOptions: { modelAssetPath: p, delegate },
                 runningMode: 'VIDEO',
                 numHands: 2,
@@ -83,42 +215,87 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
                 minHandPresenceConfidence: 0.30,
                 minTrackingConfidence: 0.25,
               });
-              if (handLm) break;
+              if (hl && !isCancelled) {
+                fallbackHandRef.current = hl;
+                setVisionStatus('fallback');
+                return;
+              }
+              hl?.close();
             } catch {
               // try next
             }
           }
-          if (handLm) break;
         }
-
-        if (isCancelled) {
-          handLm?.close();
-          return;
-        }
-        handLandmarkerRef.current = handLm;
-      } catch (err: unknown) {
-        console.warn('Vision models loading notice:', err);
+      } catch (err) {
+        console.warn('Vision fallback notice:', err);
       }
     }
 
-    initHandVision();
+    try {
+      const worker = new Worker(new URL('../../workers/handVisionWorker.ts', import.meta.url), {
+        type: 'module',
+      });
+
+      worker.onmessage = (event: MessageEvent<WorkerOutMessage>) => {
+        if (isCancelled) return;
+        const data = event.data;
+        if (data.type === 'ready') {
+          setVisionStatus('ready');
+          workerBusyRef.current = false;
+        } else if (data.type === 'error') {
+          console.warn('Worker vision error, falling back:', data.message);
+          worker.terminate();
+          workerRef.current = null;
+          void initFallbackMainThread();
+        } else if (data.type === 'result') {
+          workerBusyRef.current = false;
+          handleLandmarksUpdate(
+            data.leftHand,
+            data.rightHand,
+            data.pose,
+            data.hasAnyHand,
+            performance.now()
+          );
+        }
+      };
+
+      worker.onerror = () => {
+        if (isCancelled) return;
+        worker.terminate();
+        workerRef.current = null;
+        void initFallbackMainThread();
+      };
+
+      workerRef.current = worker;
+      worker.postMessage({
+        type: 'init',
+        wasmUrls,
+        handModelUrls,
+        poseModelUrls,
+        isMirrored,
+      });
+    } catch {
+      void initFallbackMainThread();
+    }
 
     return () => {
       isCancelled = true;
-      handLandmarkerRef.current?.close();
-      handLandmarkerRef.current = null;
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      fallbackHandRef.current?.close();
+      fallbackHandRef.current = null;
     };
-  }, []);
+  }, [handleLandmarksUpdate, isMirrored]);
 
-  // 2. Start Lightweight Camera Feed (320x240-480x360 @ 24fps keeps CPU/GPU cool)
+  // 2. Start Native Smooth 30fps Camera Feed (640x480 is optimal for Windows webcam drivers)
   const startCamera = useCallback(async () => {
     try {
       setErrorMessage(null);
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          width: { ideal: 320, max: 480 },
-          height: { ideal: 240, max: 360 },
-          frameRate: { ideal: 24, max: 30 },
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+          frameRate: { ideal: 30, min: 20 },
           facingMode: 'user',
         },
         audio: false,
@@ -148,55 +325,30 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
     };
   }, [startCamera]);
 
-  // 3. Paced ~16 FPS Recognition Loop (leaves >=70% frame budget free so system never lags)
+  // 3. Smooth 60 FPS Render + Zero-Copy Off-Thread Frame Dispatch
   useEffect(() => {
     let isDisposed = false;
+    let rafId: number | null = null;
     let lastVideoTime = -1;
+    let lastRenderAt = performance.now();
     let lastBrightnessCheck = 0;
     let lastLowLightVal = false;
-    let lastDetectTime = 0;
+    let lastFallbackRun = 0;
+    let lastFallbackDetectTime = 0;
 
     const sampleCanvas = document.createElement('canvas');
     sampleCanvas.width = 16;
     sampleCanvas.height = 16;
     const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
 
-    let prevMachineKey = '';
-    let prevCandidateGloss = '';
-    const wristHistory: Array<{ x: number; y: number }> = [];
-
-    const computeKinematics = (domWrist: RawLandmark | undefined): KinematicsContext => {
-      if (!domWrist) {
-        wristHistory.length = 0;
-        return { dx: 0, dy: 0, oscillationX: 0, oscillationY: 0, speed: 0 };
-      }
-      wristHistory.push({ x: domWrist.x, y: domWrist.y });
-      if (wristHistory.length > 5) wristHistory.shift();
-      if (wristHistory.length < 2) {
-        return { dx: 0, dy: 0, oscillationX: 0, oscillationY: 0, speed: 0 };
-      }
-      const first = wristHistory[0];
-      const last = wristHistory[wristHistory.length - 1];
-      let pathX = 0;
-      let pathY = 0;
-      for (let i = 1; i < wristHistory.length; i++) {
-        pathX += Math.abs(wristHistory[i].x - wristHistory[i - 1].x);
-        pathY += Math.abs(wristHistory[i].y - wristHistory[i - 1].y);
-      }
-      const dx = last.x - first.x;
-      const dy = last.y - first.y;
-      return {
-        dx,
-        dy,
-        oscillationX: pathX / wristHistory.length,
-        oscillationY: pathY / wristHistory.length,
-        speed: Math.sqrt(dx * dx + dy * dy),
-      };
+    const renderedHands = {
+      left: null as RawLandmark[] | null,
+      right: null as RawLandmark[] | null,
     };
 
     const drawHand = (ctx: CanvasRenderingContext2D, pts: RawLandmark[], color: string, w: number, h: number) => {
       ctx.strokeStyle = color;
-      ctx.lineWidth = 2.2;
+      ctx.lineWidth = 2.5;
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
       ctx.fillStyle = color;
@@ -226,160 +378,133 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
         const sx = isMirrored ? (1 - pt.x) * w : pt.x * w;
         const sy = pt.y * h;
         ctx.beginPath();
-        ctx.arc(sx, sy, 3, 0, 2 * Math.PI);
+        ctx.arc(sx, sy, 3.5, 0, 2 * Math.PI);
         ctx.fill();
       });
     };
 
-    const publishMachineState = (out: StateMachineOutput, cand: { gloss: string; confidence: number } | null) => {
-      const pctProg = Math.round(out.holdProgress * 100);
-      const pctConf = Math.round(out.confidence * 100);
-      const nextKey = `${out.state}|${out.confirmedGloss ?? ''}|${pctProg}|${pctConf}|${out.topGuesses.join(',')}`;
-      if (nextKey !== prevMachineKey || out.shouldCommit) {
-        prevMachineKey = nextKey;
-        setMachineState(out);
-        onStateUpdate(out);
-      }
-
-      const candKey = cand ? `${cand.gloss}|${Math.round(cand.confidence * 100)}` : '';
-      if (candKey !== prevCandidateGloss) {
-        prevCandidateGloss = candKey;
-        setLiveCandidate(cand);
-      }
-    };
-
-    const tick = () => {
+    const loop = () => {
       if (isDisposed) return;
 
-      const tStart = performance.now();
+      const now = performance.now();
+      const dtMs = Math.max(1, now - lastRenderAt);
+      lastRenderAt = now;
+
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      const hl = handLandmarkerRef.current;
 
-      if (video && canvas && video.readyState >= 2 && hl) {
+      if (video && canvas && video.readyState >= 2) {
         if (video.videoWidth > 0 && (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight)) {
           canvas.width = video.videoWidth;
           canvas.height = video.videoHeight;
         }
 
-        const ctx = canvas.getContext('2d');
-        if (ctx && video.currentTime !== lastVideoTime) {
-          lastVideoTime = video.currentTime;
-          const frameTime = Math.max(Math.round(tStart), lastDetectTime + 1);
-          lastDetectTime = frameTime;
-
-          const w = canvas.width;
-          const h = canvas.height;
-
-          // Low-light check every 4 seconds
-          if (sampleCtx && tStart - lastBrightnessCheck > 4000) {
-            lastBrightnessCheck = tStart;
-            try {
-              sampleCtx.drawImage(video, 0, 0, 16, 16);
-              const imgData = sampleCtx.getImageData(0, 0, 16, 16).data;
-              let totalLuma = 0;
-              for (let i = 0; i < imgData.length; i += 4) {
-                totalLuma += 0.299 * imgData[i] + 0.587 * imgData[i + 1] + 0.114 * imgData[i + 2];
-              }
-              const low = totalLuma / 256 < 40;
-              if (low !== lastLowLightVal) {
-                lastLowLightVal = low;
-                setIsLowLight(low);
-              }
-            } catch {
-              // Ignore
-            }
-          }
-
-          let rawLeftHand: RawLandmark[] | null = null;
-          let rawRightHand: RawLandmark[] | null = null;
-          let hasAnyHand = false;
-
+        // Low-light sampling every 4s
+        if (sampleCtx && now - lastBrightnessCheck > 4000) {
+          lastBrightnessCheck = now;
           try {
-            const handRes = hl.detectForVideo(video, frameTime);
-            if (handRes && handRes.landmarks && handRes.landmarks.length > 0) {
-              hasAnyHand = true;
-              if (handRes.landmarks.length >= 2) {
-                const h0 = handRes.landmarks[0];
-                const h1 = handRes.landmarks[1];
+            sampleCtx.drawImage(video, 0, 0, 16, 16);
+            const imgData = sampleCtx.getImageData(0, 0, 16, 16).data;
+            let totalLuma = 0;
+            for (let i = 0; i < imgData.length; i += 4) {
+              totalLuma += 0.299 * imgData[i] + 0.587 * imgData[i + 1] + 0.114 * imgData[i + 2];
+            }
+            const low = totalLuma / 256 < 40;
+            if (low !== lastLowLightVal) {
+              lastLowLightVal = low;
+              setIsLowLight(low);
+            }
+          } catch {
+            // Ignore
+          }
+        }
+
+        // Dispatch frame to off-thread Worker whenever idle and video has a new frame
+        const worker = workerRef.current;
+        if (worker && visionStatus === 'ready' && !workerBusyRef.current && video.currentTime !== lastVideoTime) {
+          lastVideoTime = video.currentTime;
+          workerBusyRef.current = true;
+          createImageBitmap(video, {
+            resizeWidth: 320,
+            resizeHeight: 240,
+            resizeQuality: 'low',
+          })
+            .then((bitmap) => {
+              if (isDisposed || !workerRef.current) {
+                bitmap.close();
+                workerBusyRef.current = false;
+                return;
+              }
+              workerRef.current.postMessage(
+                { type: 'frame', bitmap, timestampMs: now, isMirrored },
+                [bitmap]
+              );
+            })
+            .catch(() => {
+              workerBusyRef.current = false;
+            });
+        } else if (!worker && fallbackHandRef.current && video.currentTime !== lastVideoTime && now - lastFallbackRun > 55) {
+          // Main-thread fallback paced at ~18fps if worker unavailable
+          lastVideoTime = video.currentTime;
+          lastFallbackRun = now;
+          const frameTime = Math.max(Math.round(now), lastFallbackDetectTime + 1);
+          lastFallbackDetectTime = frameTime;
+          try {
+            const res = fallbackHandRef.current.detectForVideo(video, frameTime);
+            let rawLeft: RawLandmark[] | null = null;
+            let rawRight: RawLandmark[] | null = null;
+            const hasAny = !!(res?.landmarks && res.landmarks.length > 0);
+            if (hasAny) {
+              if (res.landmarks.length >= 2) {
+                const h0 = res.landmarks[0];
+                const h1 = res.landmarks[1];
                 const x0 = isMirrored ? 1 - h0[0].x : h0[0].x;
                 const x1 = isMirrored ? 1 - h1[0].x : h1[0].x;
-                const leftLm = x0 < x1 ? h0 : h1;
-                const rightLm = x0 < x1 ? h1 : h0;
-                rawLeftHand = leftLm.map((p) => ({ x: p.x, y: p.y, z: p.z || 0 }));
-                rawRightHand = rightLm.map((p) => ({ x: p.x, y: p.y, z: p.z || 0 }));
+                const l = x0 < x1 ? h0 : h1;
+                const r = x0 < x1 ? h1 : h0;
+                rawLeft = l.map((p) => ({ x: p.x, y: p.y, z: p.z || 0 }));
+                rawRight = r.map((p) => ({ x: p.x, y: p.y, z: p.z || 0 }));
               } else {
-                rawRightHand = handRes.landmarks[0].map((p) => ({ x: p.x, y: p.y, z: p.z || 0 }));
+                rawRight = res.landmarks[0].map((p) => ({ x: p.x, y: p.y, z: p.z || 0 }));
               }
             }
+            handleLandmarksUpdate(rawLeft, rawRight, null, hasAny, now);
           } catch {
             // Drop frame safely
           }
+        }
 
-          // Draw landmarks only on processed frames
+        // Smooth 60 FPS Landmark Overlay Rendering (decoupled from worker speed!)
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const w = canvas.width;
+          const h = canvas.height;
           ctx.clearRect(0, 0, w, h);
-          if (showLandmarks && hasAnyHand) {
-            if (rawRightHand) drawHand(ctx, rawRightHand, '#0F766E', w, h);
-            if (rawLeftHand) drawHand(ctx, rawLeftHand, '#0EA5E9', w, h);
-          }
 
-          const activeWrist =
-            rawRightHand && rawLeftHand
-              ? rawLeftHand[0].y < rawRightHand[0].y - 0.08
-                ? rawLeftHand[0]
-                : rawRightHand[0]
-              : (rawRightHand ?? rawLeftHand)?.[0];
-          const kinematics = computeKinematics(activeWrist);
+          if (showLandmarks && targetHandsRef.current.hasAnyHand) {
+            const alpha = Math.min(1, 1 - Math.exp(-dtMs * 0.032));
+            renderedHands.right = lerpLandmarks(renderedHands.right, targetHandsRef.current.right, alpha);
+            renderedHands.left = lerpLandmarks(renderedHands.left, targetHandsRef.current.left, alpha);
 
-          if (hasAnyHand) {
-            const recog = classifyPharmacySignGesture(
-              rawLeftHand,
-              rawRightHand,
-              null,
-              !isMirrored,
-              kinematics
-            );
-            const cand =
-              recog.candidateGloss !== 'SEARCHING' && !recog.isResting
-                ? { gloss: recog.candidateGloss, confidence: recog.confidence }
-                : null;
-
-            const gaterOutput = holdGaterRef.current.update(
-              true,
-              recog.candidateGloss,
-              recog.confidence,
-              recog.topCandidates.map((c) => c.gloss),
-              tStart
-            );
-
-            publishMachineState(gaterOutput, cand);
-
-            if (gaterOutput.shouldCommit && gaterOutput.confirmedGloss) {
-              onConfirmSign(gaterOutput.confirmedGloss);
-            }
+            if (renderedHands.right) drawHand(ctx, renderedHands.right, '#0F766E', w, h);
+            if (renderedHands.left) drawHand(ctx, renderedHands.left, '#0EA5E9', w, h);
           } else {
-            const gaterOutput = holdGaterRef.current.update(false, null, 0, [], tStart);
-            publishMachineState(gaterOutput, null);
+            renderedHands.right = null;
+            renderedHands.left = null;
           }
         }
       }
 
-      // Pace next tick dynamically: target ~60ms cadence, always leave >=30ms idle time after inference
-      const elapsed = performance.now() - tStart;
-      const delayMs = Math.max(30, 60 - elapsed);
-      loopTimerRef.current = window.setTimeout(tick, delayMs);
+      rafId = requestAnimationFrame(loop);
     };
 
-    loopTimerRef.current = window.setTimeout(tick, 60);
+    rafId = requestAnimationFrame(loop);
 
     return () => {
       isDisposed = true;
-      if (loopTimerRef.current !== null) {
-        clearTimeout(loopTimerRef.current);
-        loopTimerRef.current = null;
-      }
+      if (rafId !== null) cancelAnimationFrame(rafId);
     };
-  }, [showLandmarks, isMirrored, onConfirmSign, onStateUpdate]);
+  }, [showLandmarks, isMirrored, visionStatus, handleLandmarksUpdate]);
 
   const radius = 16;
   const circumference = 2 * Math.PI * radius;
@@ -464,7 +589,7 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
                       strokeDasharray={circumference}
                       strokeDashoffset={strokeDashoffset}
                       strokeLinecap="round"
-                      className="transition-[stroke-dashoffset] duration-100 ease-out text-white"
+                      className="transition-[stroke-dashoffset] duration-150 ease-out text-white"
                     />
                   </svg>
                   <span className="absolute text-[10px] font-mono font-bold">
@@ -486,6 +611,23 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
                 <span>Move to brighter light</span>
               </div>
             )}
+
+            <div className="absolute bottom-3 left-3 z-10">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-black/65 text-white/90 text-[11px] font-medium border border-white/15">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full ${
+                    visionStatus === 'loading' ? 'bg-amber-400 animate-pulse' : 'bg-emerald-400'
+                  }`}
+                />
+                <span>
+                  {visionStatus === 'loading'
+                    ? 'Starting AI...'
+                    : visionStatus === 'ready'
+                    ? 'AI Ready (Fast Worker)'
+                    : 'AI Ready'}
+                </span>
+              </span>
+            </div>
 
             <div className="absolute bottom-3 right-3 flex items-center gap-2 z-10">
               <button
@@ -511,7 +653,7 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
         </div>
         <div className="w-full h-1.5 bg-[#E2E8F0] rounded-full overflow-hidden">
           <div
-            className="h-full bg-[#0F766E] transition-all duration-100 ease-out"
+            className="h-full bg-[#0F766E] transition-all duration-150 ease-out"
             style={{ width: `${Math.round(machineState.confidence * 100)}%` }}
           />
         </div>

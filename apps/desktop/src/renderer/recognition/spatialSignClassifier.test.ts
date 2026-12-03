@@ -404,4 +404,45 @@ describe('Pharmacy-Scoped 15-Sign Classifier Accuracy', () => {
     thumbsDown[4] = { x: 0.58, y: 0.60, z: 0 };
     expect(classifyPharmacySignGesture(null, thumbsDown, pose, false).candidateGloss).toBe('NO');
   });
+
+  it('classifies remaining pharmacy signs (HELLO, THANK-YOU, HELP symmetric, ALLERGY)', () => {
+    const pose = createMockPose();
+
+    // HELLO (lateral flat open palm above shoulder)
+    const helloHand = createMockHand({ x: 0.72, y: 0.28 }, {
+      thumb: true,
+      index: true,
+      middle: true,
+      ring: true,
+      pinky: true,
+    });
+    expect(classifyPharmacySignGesture(null, helloHand, pose, false).candidateGloss).toBe('HELLO');
+
+    // THANK-YOU (centered flat open palm near mouth/chin)
+    const thankYouHand = createMockHand({ x: 0.50, y: 0.36 }, {
+      thumb: true,
+      index: true,
+      middle: true,
+      ring: true,
+      pinky: true,
+    });
+    expect(classifyPharmacySignGesture(null, thankYouHand, pose, false).candidateGloss).toBe('THANK-YOU');
+
+    // HELP works symmetrically even when right hand is flat and left hand is fist
+    const flatRight = createMockHand({ x: 0.52, y: 0.52 }, {
+      thumb: true,
+      index: true,
+      middle: true,
+      ring: true,
+      pinky: true,
+    });
+    const fistLeft = createMockHand({ x: 0.46, y: 0.50 }, {});
+    expect(classifyPharmacySignGesture(fistLeft, flatRight, pose, false).candidateGloss).toBe('HELP');
+
+    // ALLERGY (index finger near nose)
+    const noseHand = createMockHand({ x: 0.50, y: 0.46 }, { index: true });
+    // Place index tip right on nose (0.50, 0.22)
+    noseHand[8] = { x: 0.50, y: 0.22, z: 0 };
+    expect(classifyPharmacySignGesture(null, noseHand, pose, false).candidateGloss).toBe('ALLERGY');
+  });
 });
