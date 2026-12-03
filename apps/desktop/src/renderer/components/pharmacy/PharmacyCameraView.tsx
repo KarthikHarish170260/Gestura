@@ -51,8 +51,8 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
     topGuesses: [],
   });
 
-  // Fast 2-of-5 frame hold gater with 140ms early unlock when switching signs
-  const holdGaterRef = useRef<PharmacyHoldGater>(new PharmacyHoldGater(5, 2, 0.65, 0.45, 350, true));
+  // 900ms inter-sign cooldown gap + 4-of-8 frame hold prevents transitional misfires and duplicate repeats
+  const holdGaterRef = useRef<PharmacyHoldGater>(new PharmacyHoldGater(8, 4, 0.65, 0.45, 900, false, 2200));
   const workerRef = useRef<Worker | null>(null);
   const workerBusyRef = useRef<boolean>(false);
   const fallbackHandRef = useRef<HandLandmarker | null>(null);
@@ -600,6 +600,8 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
                 <span className="text-sm font-semibold tracking-wide">
                   {machineState.state === 'DETECTING' && liveCandidate
                     ? `Detecting ${liveCandidate.gloss} — hold steady...`
+                    : machineState.state === 'CONFIRMED'
+                    ? `${machineState.userMessage} · Ready for next sign...`
                     : machineState.userMessage}
                 </span>
               </div>

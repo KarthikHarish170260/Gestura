@@ -130,4 +130,35 @@ describe('PharmacyHoldGater State Machine', () => {
     }
     expect(painCommitted).toBe(true);
   });
+
+  it('8. Enforces 900ms gap before next sign and suppresses accidental repeat spam', () => {
+    const gapGater = new PharmacyHoldGater(8, 4, 0.65, 0.45, 900, false, 2200);
+
+    // 4 frames commit WATER
+    let firstCommit = false;
+    for (let i = 0; i < 4; i++) {
+      const res = gapGater.update(true, 'WATER', 0.95, ['WATER'], 1000 + i * 33);
+      if (res.shouldCommit) firstCommit = true;
+    }
+    expect(firstCommit).toBe(true);
+    const commitTime = 1099;
+
+    // During 900ms gap, another sign must NOT commit yet
+    for (let i = 0; i < 4; i++) {
+      const res = gapGater.update(true, 'PAIN', 0.95, ['PAIN'], commitTime + 400 + i * 33);
+      expect(res.shouldCommit).toBe(false);
+    }
+
+    // Continuing to hold WATER after 900ms gap (within 2200ms) does NOT spam-repeat WATER
+    const stillHoldingWater = gapGater.update(true, 'WATER', 0.95, ['WATER'], commitTime + 1100);
+    expect(stillHoldingWater.shouldCommit).toBe(false);
+
+    // After 900ms gap expires, switching to PAIN commits in 4 frames
+    let painCommitted = false;
+    for (let i = 0; i < 4; i++) {
+      const res = gapGater.update(true, 'PAIN', 0.95, ['PAIN'], commitTime + 950 + i * 33);
+      if (res.shouldCommit && res.confirmedGloss === 'PAIN') painCommitted = true;
+    }
+    expect(painCommitted).toBe(true);
+  });
 });

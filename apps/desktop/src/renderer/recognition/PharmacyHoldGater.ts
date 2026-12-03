@@ -27,6 +27,7 @@ export class PharmacyHoldGater {
   private unsureLowerThreshold: number;
   private lockDurationMs: number;
   private unlockOnSwitch: boolean;
+  private repeatCooldownMs: number;
 
   constructor(
     windowSize = 12,
@@ -34,7 +35,8 @@ export class PharmacyHoldGater {
     confidenceThreshold = 0.75,
     unsureLowerThreshold = 0.50,
     lockDurationMs = 800,
-    unlockOnSwitch = false
+    unlockOnSwitch = false,
+    repeatCooldownMs = 0
   ) {
     this.windowSize = windowSize;
     this.minConfirmFrames = minConfirmFrames;
@@ -42,6 +44,7 @@ export class PharmacyHoldGater {
     this.unsureLowerThreshold = unsureLowerThreshold;
     this.lockDurationMs = lockDurationMs;
     this.unlockOnSwitch = unlockOnSwitch;
+    this.repeatCooldownMs = repeatCooldownMs;
   }
 
   private lockStart = 0;
@@ -93,9 +96,10 @@ export class PharmacyHoldGater {
       }
     }
 
-    // 2. NO_HAND state
+    // 2. NO_HAND state (also clears repeat guard so releasing hand lets user sign same word intentionally)
     if (!hasHand || !candidateGloss || candidateGloss === 'SEARCHING' || candidateGloss === 'NO_HAND') {
       this.frameWindow = [];
+      this.lastConfirmedGloss = '';
       this.currentState = 'NO_HAND';
       return {
         state: 'NO_HAND',
@@ -104,6 +108,24 @@ export class PharmacyHoldGater {
         shouldCommit: false,
         holdProgress: 0,
         confidence: 0,
+        topGuesses: [],
+      };
+    }
+
+    // 2b. Prevent accidental repeat spam while user continues holding the exact same sign after lock ends
+    if (
+      this.repeatCooldownMs > 0 &&
+      candidateGloss === this.lastConfirmedGloss &&
+      now < this.lockStart + this.repeatCooldownMs
+    ) {
+      this.currentState = 'CONFIRMED';
+      return {
+        state: 'CONFIRMED',
+        userMessage: `Got it: ${this.lastConfirmedGloss}`,
+        confirmedGloss: this.lastConfirmedGloss,
+        shouldCommit: false,
+        holdProgress: 1.0,
+        confidence,
         topGuesses: [],
       };
     }
