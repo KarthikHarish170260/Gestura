@@ -408,7 +408,7 @@ describe('Pharmacy-Scoped 15-Sign Classifier Accuracy', () => {
   it('classifies remaining pharmacy signs (HELLO, THANK-YOU, HELP symmetric, ALLERGY)', () => {
     const pose = createMockPose();
 
-    // HELLO (lateral flat open palm above shoulder)
+    // HELLO (lateral flat open palm above shoulder OR held upright at shoulder/chest height)
     const helloHand = createMockHand({ x: 0.72, y: 0.28 }, {
       thumb: true,
       index: true,
@@ -417,6 +417,15 @@ describe('Pharmacy-Scoped 15-Sign Classifier Accuracy', () => {
       pinky: true,
     });
     expect(classifyPharmacySignGesture(null, helloHand, pose, false).candidateGloss).toBe('HELLO');
+
+    const helloChestHand = createMockHand({ x: 0.64, y: 0.62 }, {
+      thumb: true,
+      index: true,
+      middle: true,
+      ring: true,
+      pinky: true,
+    });
+    expect(classifyPharmacySignGesture(null, helloChestHand, pose, false).candidateGloss).toBe('HELLO');
 
     // THANK-YOU (centered flat open palm near mouth/chin)
     const thankYouHand = createMockHand({ x: 0.50, y: 0.36 }, {

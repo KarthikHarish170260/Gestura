@@ -420,7 +420,6 @@ export function classifyPharmacySignGesture(
     normNose,
     normMouth,
     avgShoulderY,
-    shoulderDist,
     isNearTemple,
     isNearMouth,
     isNearForehead,
@@ -454,22 +453,26 @@ export function classifyPharmacySignGesture(
     boost('HEADACHE', 0.62);
   }
 
-  // 3. HELLO: Single-hand flat open palm raised lateral to temple/head
-  if (!twoHandsPresent && dom.isFlatPalm && domWrist.y < avgShoulderY + 0.10 && lateralOffset >= 0.15) {
-    const waveBoost = kinematics && kinematics.oscillationX > 0.010 ? 0.03 : 0;
-    boost('HELLO', lateralOffset > 0.18 * (shoulderDist / 0.30) ? 0.95 + waveBoost : 0.90);
+  // 3. HELLO: Single-hand open flat palm raised/waving beside head OR held upright in front of shoulder/chest
+  if (!twoHandsPresent && dom.isFlatPalm && domWrist.y < 0.86) {
+    const isWaving = !!(kinematics && kinematics.oscillationX > 0.010);
+    const isLateralHead = domWrist.y < avgShoulderY + 0.18 && lateralOffset >= 0.13;
+    const isUprightNeutralGreeting = !isNearForehead && !isNearMouth && !dom.isHorizontalPalm;
+    if (isWaving || isLateralHead || isUprightNeutralGreeting) {
+      boost('HELLO', isWaving || lateralOffset >= 0.15 ? 0.96 : 0.94);
+    }
   }
 
-  // 4. THANK-YOU: Single-hand flat open palm near chin / mouth / upper chest (below forehead, centered)
+  // 4. THANK-YOU: Single-hand flat open palm centered right at chin / mouth (and not waving laterally)
   if (
     !twoHandsPresent &&
     dom.isFlatPalm &&
     !isNearForehead &&
-    lateralOffset < 0.17 &&
-    domWrist.y < avgShoulderY + 0.20
+    isNearMouth &&
+    lateralOffset < 0.15
   ) {
     const forwardSweepBoost = kinematics && kinematics.dy > 0.008 ? 0.02 : 0;
-    boost('THANK-YOU', 0.95 + forwardSweepBoost);
+    boost('THANK-YOU', 0.96 + forwardSweepBoost);
   }
 
   // 5. HEADACHE: Index finger (or 2 fingers) pointing near temple or forehead
