@@ -66,7 +66,7 @@ export class PharmacyHoldGater {
     // 1. Check commit lock (with optional smooth early-unlock when switching sign or dropping hand)
     if (now < this.lockUntil && this.lastConfirmedGloss) {
       const elapsedInLock = now - this.lockStart;
-      const handRemoved = !hasHand && elapsedInLock >= 180;
+      const handRemoved = !hasHand && elapsedInLock >= 120;
       const switchedSign =
         hasHand &&
         candidateGloss &&
@@ -74,7 +74,7 @@ export class PharmacyHoldGater {
         candidateGloss !== 'NO_HAND' &&
         candidateGloss !== this.lastConfirmedGloss &&
         confidence >= this.confidenceThreshold &&
-        elapsedInLock >= 220;
+        elapsedInLock >= 140;
 
       if (this.unlockOnSwitch && (handRemoved || switchedSign)) {
         this.lockUntil = 0;

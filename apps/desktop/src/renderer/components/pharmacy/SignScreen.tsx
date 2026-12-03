@@ -34,14 +34,21 @@ export const SignScreen: React.FC<SignScreenProps> = ({ onNavigate }) => {
   const [typeInsteadOpen, setTypeInsteadOpen] = useState(false);
   const [typedText, setTypedText] = useState('');
 
-  // Native Speech Synthesis TTS
+  // Native Speech Synthesis TTS (deferred so Windows SAPI never blocks camera animation frames)
   const speakPhrase = useCallback((text: string) => {
     if ('speechSynthesis' in window && text.trim().length > 0) {
-      window.speechSynthesis.cancel();
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.rate = settings.ttsRate || 1.0;
-      utterance.volume = settings.ttsVolume ?? 1.0;
-      window.speechSynthesis.speak(utterance);
+      const trimmed = text.trim();
+      setTimeout(() => {
+        try {
+          window.speechSynthesis.cancel();
+          const utterance = new SpeechSynthesisUtterance(trimmed);
+          utterance.rate = settings.ttsRate || 1.0;
+          utterance.volume = settings.ttsVolume ?? 1.0;
+          window.speechSynthesis.speak(utterance);
+        } catch {
+          // Ignore speech synthesis errors in restricted environments
+        }
+      }, 0);
     }
   }, [settings.ttsRate, settings.ttsVolume]);
 

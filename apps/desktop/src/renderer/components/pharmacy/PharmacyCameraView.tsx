@@ -11,21 +11,6 @@ interface PharmacyCameraViewProps {
   isMirrored?: boolean;
 }
 
-function lerpLandmarks(
-  current: RawLandmark[] | null,
-  target: RawLandmark[] | null,
-  alpha: number
-): RawLandmark[] | null {
-  if (!target) return null;
-  if (!current || current.length !== target.length) return target;
-  const inv = 1 - alpha;
-  return target.map((p, i) => ({
-    x: current[i].x * inv + p.x * alpha,
-    y: current[i].y * inv + p.y * alpha,
-    z: (current[i].z ?? 0) * inv + (p.z ?? 0) * alpha,
-  }));
-}
-
 export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
   onConfirmSign,
   onStateUpdate,
@@ -49,14 +34,14 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
     topGuesses: [],
   });
 
-  // Fast 3-of-6 frame hold gater with smooth early-unlock when switching signs
-  const holdGaterRef = useRef<PharmacyHoldGater>(new PharmacyHoldGater(6, 3, 0.70, 0.45, 500, true));
+  // Zero-lag 2-of-4 frame hold gater with 140ms early unlock when switching signs
+  const holdGaterRef = useRef<PharmacyHoldGater>(new PharmacyHoldGater(4, 2, 0.68, 0.45, 350, true));
   const handLandmarkerRef = useRef<HandLandmarker | null>(null);
   const poseLandmarkerRef = useRef<PoseLandmarker | null>(null);
   const animationFrameId = useRef<number | null>(null);
   const [liveCandidate, setLiveCandidate] = useState<{ gloss: string; confidence: number } | null>(null);
 
-  // 1. Initialize MediaPipe Hand & Pose Landmarkers in parallel
+  // 1. Initialize HandLandmarker first (immediate tracking), then PoseLandmarker lazily
   useEffect(() => {
     let isCancelled = false;
 
@@ -75,9 +60,9 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
               baseOptions: { modelAssetPath: p, delegate },
               runningMode: 'VIDEO',
               numHands: 2,
-              minHandDetectionConfidence: 0.42,
-              minHandPresenceConfidence: 0.42,
-              minTrackingConfidence: 0.42,
+              minHandDetectionConfidence: 0.30,
+              minHandPresenceConfidence: 0.30,
+              minTrackingConfidence: 0.25,
             });
             if (hl) return hl;
           } catch {
@@ -102,9 +87,9 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
             const pl = await PoseLandmarker.createFromOptions(vision, {
               baseOptions: { modelAssetPath: p, delegate },
               runningMode: 'VIDEO',
-              minPoseDetectionConfidence: 0.38,
-              minPosePresenceConfidence: 0.38,
-              minTrackingConfidence: 0.38,
+              minPoseDetectionConfidence: 0.35,
+              minPosePresenceConfidence: 0.35,
+              minTrackingConfidence: 0.30,
             });
             if (pl) return pl;
           } catch {
@@ -139,24 +124,21 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
         }
         if (isCancelled) return;
 
-        // Assign each landmarker as soon as its loader resolves
-        const handPromise = loadHandLandmarker(vision).then((handLm) => {
-          if (isCancelled) {
-            handLm?.close();
-            return;
-          }
-          handLandmarkerRef.current = handLm;
-        });
+        // Prioritize HandLandmarker so camera tracking goes live immediately
+        const handLm = await loadHandLandmarker(vision);
+        if (isCancelled) {
+          handLm?.close();
+          return;
+        }
+        handLandmarkerRef.current = handLm;
 
-        const posePromise = loadPoseLandmarker(vision).then((poseLm) => {
-          if (isCancelled) {
-            poseLm?.close();
-            return;
-          }
-          poseLandmarkerRef.current = poseLm;
-        });
-
-        await Promise.all([handPromise, posePromise]);
+        // Load PoseLandmarker asynchronously afterward without delaying hands
+        const poseLm = await loadPoseLandmarker(vision);
+        if (isCancelled) {
+          poseLm?.close();
+          return;
+        }
+        poseLandmarkerRef.current = poseLm;
       } catch (err: unknown) {
         console.warn('Vision models loading notice:', err);
       }
@@ -171,14 +153,14 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
     };
   }, []);
 
-  // 2. Start Camera Feed (prefer smooth 30fps)
+  // 2. Start Camera Feed (480x360 @ 30fps keeps WebGL upload & latency minimal)
   const startCamera = useCallback(async () => {
     try {
       setErrorMessage(null);
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          width: { ideal: 640 },
-          height: { ideal: 480 },
+          width: { ideal: 480, max: 640 },
+          height: { ideal: 360, max: 480 },
           frameRate: { ideal: 30, min: 20 },
           facingMode: 'user',
         },
@@ -209,15 +191,16 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
     };
   }, [startCamera]);
 
-  // 3. High-Throughput Recognition + 60fps Interpolated Overlay Loop
+  // 3. Zero-Lag Adaptive Real-Time Recognition Loop
   useEffect(() => {
     let lastVideoTime = -1;
     let lastBrightnessCheck = 0;
     let lastLowLightVal = false;
     let lastDetectTime = 0;
-    let videoFrameCounter = 0;
+    let lastPoseTime = 0;
+    let nextAllowedDetectAt = 0;
 
-    // Reusable 16x16 canvas for low-light checks (no per-tick DOM allocation)
+    // Reusable 16x16 canvas for low-light checks
     const sampleCanvas = document.createElement('canvas');
     sampleCanvas.width = 16;
     sampleCanvas.height = 16;
@@ -228,12 +211,6 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
       right: null as RawLandmark[] | null,
       pose: null as RawLandmark[] | null,
       hasHands: false,
-    };
-
-    // 60fps visually smoothed landmarks for silky rendering
-    const renderedHands = {
-      left: null as RawLandmark[] | null,
-      right: null as RawLandmark[] | null,
     };
 
     let prevMachineKey = '';
@@ -247,7 +224,7 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
         return { dx: 0, dy: 0, oscillationX: 0, oscillationY: 0, speed: 0 };
       }
       wristHistory.push({ x: domWrist.x, y: domWrist.y });
-      if (wristHistory.length > 6) wristHistory.shift();
+      if (wristHistory.length > 5) wristHistory.shift();
       if (wristHistory.length < 2) {
         return { dx: 0, dy: 0, oscillationX: 0, oscillationY: 0, speed: 0 };
       }
@@ -337,13 +314,11 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
 
         const ctx = canvas.getContext('2d');
         if (ctx) {
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
-
           const w = canvas.width;
           const h = canvas.height;
 
-          // Low-light sampling every 2.5s using pre-allocated offscreen canvas
-          if (sampleCtx && now - lastBrightnessCheck > 2500) {
+          // Low-light sampling every 3s
+          if (sampleCtx && now - lastBrightnessCheck > 3000) {
             lastBrightnessCheck = now;
             try {
               sampleCtx.drawImage(video, 0, 0, 16, 16);
@@ -365,10 +340,9 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
           const hl = handLandmarkerRef.current;
           const pl = poseLandmarkerRef.current;
 
-          // Process detection ONLY ON NEW VIDEO FRAMES
-          if (video.currentTime !== lastVideoTime) {
+          // Process on new video frames with adaptive pacing to avoid frame queue lag
+          if (video.currentTime !== lastVideoTime && now >= nextAllowedDetectAt) {
             lastVideoTime = video.currentTime;
-            videoFrameCounter += 1;
             const frameTime = Math.max(Math.round(now), lastDetectTime + 1);
             lastDetectTime = frameTime;
 
@@ -376,6 +350,8 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
             let rawRightHand: RawLandmark[] | null = null;
             let rawPose: RawLandmark[] | null = cachedHands.pose;
             let hasAnyHand = false;
+
+            const tStart = performance.now();
 
             if (hl) {
               try {
@@ -401,9 +377,9 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
               }
             }
 
-            // Throttle PoseLandmarker to every 4th video frame (~7.5Hz anchor updates)
-            // so HandLandmarker runs at full camera frame rate without CPU/GPU contention.
-            if (pl && (!cachedHands.pose || videoFrameCounter % 4 === 0)) {
+            // Update seated body pose anchors only once every 1.2s so HandLandmarker stays lag-free
+            if (pl && (!cachedHands.pose || now - lastPoseTime > 1200)) {
+              lastPoseTime = now;
               try {
                 const poseRes = pl.detectForVideo(video, frameTime);
                 if (poseRes && poseRes.landmarks && poseRes.landmarks.length > 0) {
@@ -419,26 +395,27 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
               }
             }
 
-            // Fast EMA (alpha=0.78) keeps classifier snappy while damping 1-frame noise
-            const smoothedLeft = lerpLandmarks(cachedHands.left, rawLeftHand, 0.78);
-            const smoothedRight = lerpLandmarks(cachedHands.right, rawRightHand, 0.78);
-            cachedHands.left = smoothedLeft;
-            cachedHands.right = smoothedRight;
+            const inferDuration = performance.now() - tStart;
+            // Yield a brief breather if hardware inference exceeded frame budget so UI never stalls
+            nextAllowedDetectAt = inferDuration > 25 ? now + Math.min(45, inferDuration * 0.6) : 0;
+
+            cachedHands.left = rawLeftHand;
+            cachedHands.right = rawRightHand;
             cachedHands.pose = rawPose;
             cachedHands.hasHands = hasAnyHand;
 
             const activeWrist =
-              smoothedRight && smoothedLeft
-                ? smoothedLeft[0].y < smoothedRight[0].y - 0.08
-                  ? smoothedLeft[0]
-                  : smoothedRight[0]
-                : (smoothedRight ?? smoothedLeft)?.[0];
+              rawRightHand && rawLeftHand
+                ? rawLeftHand[0].y < rawRightHand[0].y - 0.08
+                  ? rawLeftHand[0]
+                  : rawRightHand[0]
+                : (rawRightHand ?? rawLeftHand)?.[0];
             const kinematics = computeKinematics(activeWrist);
 
             if (hasAnyHand) {
               const recog = classifyPharmacySignGesture(
-                smoothedLeft,
-                smoothedRight,
+                rawLeftHand,
+                rawRightHand,
                 rawPose,
                 !isMirrored,
                 kinematics
@@ -467,15 +444,11 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
             }
           }
 
-          // 60 FPS Visual Interpolation for buttery-smooth hand tracking overlay
+          // Instant zero-lag landmark drawing synced directly to live video frame
+          ctx.clearRect(0, 0, w, h);
           if (showLandmarks && cachedHands.hasHands) {
-            renderedHands.right = lerpLandmarks(renderedHands.right, cachedHands.right, 0.45);
-            renderedHands.left = lerpLandmarks(renderedHands.left, cachedHands.left, 0.45);
-            if (renderedHands.right) drawHand(ctx, renderedHands.right, '#0F766E', w, h);
-            if (renderedHands.left) drawHand(ctx, renderedHands.left, '#0EA5E9', w, h);
-          } else {
-            renderedHands.right = null;
-            renderedHands.left = null;
+            if (cachedHands.right) drawHand(ctx, cachedHands.right, '#0F766E', w, h);
+            if (cachedHands.left) drawHand(ctx, cachedHands.left, '#0EA5E9', w, h);
           }
         }
       }
@@ -512,7 +485,6 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
 
   return (
     <div className="flex flex-col w-full h-full">
-      {/* Video Viewport Container */}
       <div className="relative w-full aspect-[4/3] max-h-[460px] bg-slate-900 rounded-2xl overflow-hidden border border-[#E2E8F0] shadow-sm flex items-center justify-center">
         {hasPermission === false ? (
           <div className="flex flex-col items-center justify-center p-8 text-center text-slate-300 max-w-sm">
@@ -549,10 +521,9 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
               </div>
             </div>
 
-            {/* State Message with Smooth Circular Hold Ring */}
             <div className="absolute top-4 inset-x-0 flex justify-center pointer-events-none z-10 px-4">
               <div
-                className={`flex items-center gap-3 px-4 py-2 rounded-full border backdrop-blur-md transition-all duration-200 ease-out ${getStateBadgeStyle(
+                className={`flex items-center gap-3 px-4 py-2 rounded-full border backdrop-blur-md transition-all duration-150 ease-out ${getStateBadgeStyle(
                   machineState.state
                 )}`}
               >
@@ -577,7 +548,7 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
                       strokeDasharray={circumference}
                       strokeDashoffset={strokeDashoffset}
                       strokeLinecap="round"
-                      className="transition-[stroke-dashoffset] duration-150 ease-out text-white"
+                      className="transition-[stroke-dashoffset] duration-100 ease-out text-white"
                     />
                   </svg>
                   <span className="absolute text-[10px] font-mono font-bold">
@@ -615,7 +586,6 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
         )}
       </div>
 
-      {/* Slim Confidence Bar Directly Underneath Camera */}
       <div className="w-full mt-2 px-1">
         <div className="flex items-center justify-between text-xs text-slate-500 mb-1">
           <span className="font-medium">Detection Confidence</span>
@@ -625,7 +595,7 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
         </div>
         <div className="w-full h-1.5 bg-[#E2E8F0] rounded-full overflow-hidden">
           <div
-            className="h-full bg-[#0F766E] transition-all duration-150 ease-out"
+            className="h-full bg-[#0F766E] transition-all duration-100 ease-out"
             style={{ width: `${Math.round(machineState.confidence * 100)}%` }}
           />
         </div>
