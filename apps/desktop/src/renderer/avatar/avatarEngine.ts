@@ -100,17 +100,34 @@ export class AvatarEngine {
   }
 
   private playNextClip(): void {
-    this.wristTrail = [];
     if (this.queue.length > 0) {
-      this.currentClip = this.queue.shift() || null;
+      const rawNext = this.queue.shift()!;
+      const startPose: AvatarKeyframe = {
+        timeOffset: 0.0,
+        pose: this.currentPose.pose.map((p) => [...p]),
+        leftHand: this.currentPose.leftHand.map((p) => [...p]),
+        rightHand: this.currentPose.rightHand.map((p) => [...p]),
+      };
+
+      // Co-articulation: start smoothly from current pose; skip return-to-hips on intermediate signs
+      let kfs = rawNext.keyframes.slice(1);
+      if (this.queue.length > 0 && kfs.length >= 2) {
+        const lastActive = kfs[kfs.length - 2];
+        kfs = [...kfs.slice(0, -1), { ...lastActive, timeOffset: 1.0 }];
+      }
+
+      this.currentClip = {
+        ...rawNext,
+        durationMs: this.queue.length > 0 ? Math.round(rawNext.durationMs * 0.82) : rawNext.durationMs,
+        keyframes: [startPose, ...kfs],
+      };
       this.currentIndex += 1;
       this.clipStartTime = performance.now();
-      if (this.currentClip && this.onGlossProgressCallback) {
+      if (this.onGlossProgressCallback) {
         this.onGlossProgressCallback(this.currentClip.gloss, this.currentIndex, this.totalClips);
       }
     } else {
       this.currentClip = null;
-      this.currentPose = createNeutralPose();
       if (this.onSequenceCompleteCallback) {
         this.onSequenceCompleteCallback();
       }
@@ -131,6 +148,15 @@ export class AvatarEngine {
 
   private update(now: number): void {
     if (!this.currentClip) {
+      // Smoothly settle toward neutral rest pose and fade trail
+      if (this.wristTrail.length > 0) {
+        this.wristTrail.shift();
+      }
+      const rest = createNeutralPose();
+      this.currentPose = this.interpolateCatmullRom(
+        [{ ...this.currentPose, timeOffset: 0.0 }, { ...rest, timeOffset: 1.0 }],
+        0.14
+      );
       return;
     }
 

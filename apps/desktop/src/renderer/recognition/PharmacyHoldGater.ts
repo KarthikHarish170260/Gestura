@@ -2,8 +2,8 @@
  * Pharmacy Recognition State Machine & Hold Gater
  * Implements Module I exact specification:
  * - 4 States: NO_HAND, DETECTING, CONFIRMED, UNSURE
- * - 10 of 12 consecutive frames > 0.75 confidence rule
- * - 800 ms commit lock preventing duplicate flickers
+ * - Default: 10 of 12 consecutive frames > 0.75 confidence rule, 800ms lock
+ * - Fast Live Mode (unlockOnSwitch): quick 3-of-6 frame lock with smooth early unlock on sign switch
  * - Top 3 guesses in UNSURE (0.50 - 0.75 confidence)
  */
 
@@ -26,21 +26,25 @@ export class PharmacyHoldGater {
   private confidenceThreshold: number;
   private unsureLowerThreshold: number;
   private lockDurationMs: number;
+  private unlockOnSwitch: boolean;
 
   constructor(
     windowSize = 12,
     minConfirmFrames = 10,
     confidenceThreshold = 0.75,
     unsureLowerThreshold = 0.50,
-    lockDurationMs = 800
+    lockDurationMs = 800,
+    unlockOnSwitch = false
   ) {
     this.windowSize = windowSize;
     this.minConfirmFrames = minConfirmFrames;
     this.confidenceThreshold = confidenceThreshold;
     this.unsureLowerThreshold = unsureLowerThreshold;
     this.lockDurationMs = lockDurationMs;
+    this.unlockOnSwitch = unlockOnSwitch;
   }
 
+  private lockStart = 0;
   private lockUntil = 0;
   private lastConfirmedGloss = '';
   private currentState: RecognitionState = 'NO_HAND';
@@ -59,17 +63,34 @@ export class PharmacyHoldGater {
     topCandidates: string[],
     now: number
   ): StateMachineOutput {
-    // 1. If currently in 800ms commit lock
+    // 1. Check commit lock (with optional smooth early-unlock when switching sign or dropping hand)
     if (now < this.lockUntil && this.lastConfirmedGloss) {
-      return {
-        state: 'CONFIRMED',
-        userMessage: `Got it: ${this.lastConfirmedGloss}`,
-        confirmedGloss: this.lastConfirmedGloss,
-        shouldCommit: false, // Already committed at start of lock
-        holdProgress: 1.0,
-        confidence: 1.0,
-        topGuesses: [],
-      };
+      const elapsedInLock = now - this.lockStart;
+      const handRemoved = !hasHand && elapsedInLock >= 180;
+      const switchedSign =
+        hasHand &&
+        candidateGloss &&
+        candidateGloss !== 'SEARCHING' &&
+        candidateGloss !== 'NO_HAND' &&
+        candidateGloss !== this.lastConfirmedGloss &&
+        confidence >= this.confidenceThreshold &&
+        elapsedInLock >= 220;
+
+      if (this.unlockOnSwitch && (handRemoved || switchedSign)) {
+        this.lockUntil = 0;
+        this.lastConfirmedGloss = '';
+        this.frameWindow = [];
+      } else {
+        return {
+          state: 'CONFIRMED',
+          userMessage: `Got it: ${this.lastConfirmedGloss}`,
+          confirmedGloss: this.lastConfirmedGloss,
+          shouldCommit: false,
+          holdProgress: 1.0,
+          confidence: 1.0,
+          topGuesses: [],
+        };
+      }
     }
 
     // 2. NO_HAND state
@@ -87,23 +108,23 @@ export class PharmacyHoldGater {
       };
     }
 
-    // 3. Add to sliding window of 12 frames
+    // 3. Add to sliding window
     this.frameWindow.push({ gloss: candidateGloss, confidence, timestamp: now });
     if (this.frameWindow.length > this.windowSize) {
       this.frameWindow.shift();
     }
 
-    // Count consecutive / occurrences of candidate in window with conf > 0.75
     const matchingHighConfFrames = this.frameWindow.filter(
       (f) => f.gloss === candidateGloss && f.confidence >= this.confidenceThreshold
     ).length;
 
     const holdProgress = Math.min(1.0, matchingHighConfFrames / this.minConfirmFrames);
 
-    // 4. CONFIRMED state: 10 of 12 consecutive frames above 0.75
+    // 4. CONFIRMED state
     if (matchingHighConfFrames >= this.minConfirmFrames) {
       this.currentState = 'CONFIRMED';
       this.lastConfirmedGloss = candidateGloss;
+      this.lockStart = now;
       this.lockUntil = now + this.lockDurationMs;
       this.frameWindow = [];
 
@@ -118,7 +139,7 @@ export class PharmacyHoldGater {
       };
     }
 
-    // 5. UNSURE state: confidence is between 0.50 and 0.75
+    // 5. UNSURE state
     if (confidence >= this.unsureLowerThreshold && confidence < this.confidenceThreshold) {
       this.currentState = 'UNSURE';
       const guesses = topCandidates.filter((c) => c !== 'SEARCHING').slice(0, 3);
@@ -133,7 +154,7 @@ export class PharmacyHoldGater {
       };
     }
 
-    // 6. DETECTING state: below 0.50 or building up hold
+    // 6. DETECTING state
     this.currentState = 'DETECTING';
     return {
       state: 'DETECTING',
@@ -148,6 +169,7 @@ export class PharmacyHoldGater {
 
   public reset(): void {
     this.frameWindow = [];
+    this.lockStart = 0;
     this.lockUntil = 0;
     this.lastConfirmedGloss = '';
     this.currentState = 'NO_HAND';

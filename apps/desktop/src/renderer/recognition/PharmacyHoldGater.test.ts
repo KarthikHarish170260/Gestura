@@ -110,4 +110,24 @@ describe('PharmacyHoldGater State Machine', () => {
     expect(pharmacistReplyText).toContain('Morning');
     expect(glosses).toEqual(['MORNING', 'NIGHT']);
   });
+
+  it('7. Fast live mode commits in 3 frames and smoothly unlocks when switching signs', () => {
+    const fastGater = new PharmacyHoldGater(6, 3, 0.70, 0.45, 500, true);
+
+    // 3 frames commit WATER in ~99ms
+    let committed = false;
+    for (let i = 0; i < 3; i++) {
+      const res = fastGater.update(true, 'WATER', 0.95, ['WATER'], 1000 + i * 33);
+      if (res.shouldCommit) committed = true;
+    }
+    expect(committed).toBe(true);
+
+    // After 250ms, switching to PAIN unlocks immediately and commits in 3 frames
+    let painCommitted = false;
+    for (let i = 0; i < 4; i++) {
+      const res = fastGater.update(true, 'PAIN', 0.94, ['PAIN'], 1320 + i * 33);
+      if (res.shouldCommit && res.confirmedGloss === 'PAIN') painCommitted = true;
+    }
+    expect(painCommitted).toBe(true);
+  });
 });
