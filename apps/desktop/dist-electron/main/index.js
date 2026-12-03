@@ -112,7 +112,7 @@ class $ {
     }
   }
 }
-const A = w(import.meta.url), l = s.dirname(A), { app: p, BrowserWindow: y, ipcMain: F, session: I, protocol: f } = E;
+const A = w(import.meta.url), l = s.dirname(A), { app: p, BrowserWindow: v, ipcMain: F, session: I, protocol: f } = E;
 f && f.registerSchemesAsPrivileged && f.registerSchemesAsPrivileged([
   {
     scheme: "file",
@@ -125,14 +125,14 @@ f && f.registerSchemesAsPrivileged && f.registerSchemesAsPrivileged([
     }
   }
 ]);
-const v = H.randomBytes(32).toString("hex"), x = 8e3, b = "127.0.0.1", u = new $({
+const y = H.randomBytes(32).toString("hex"), x = 8e3, b = "127.0.0.1", u = new $({
   host: b,
   port: x,
-  token: v
+  token: y
 });
 let n = null;
 function S() {
-  if (n = new y({
+  if (n = new v({
     width: 1480,
     height: 940,
     minWidth: 1280,
@@ -169,12 +169,12 @@ function S() {
 }
 F.handle("app:get-sidecar-config", () => ({
   port: x,
-  token: v,
+  token: y,
   host: b
 }));
-p.whenReady().then(async () => {
-  await u.start(), S(), p.on("activate", () => {
-    y.getAllWindows().length === 0 && S();
+p.whenReady().then(() => {
+  S(), u.start(), p.on("activate", () => {
+    v.getAllWindows().length === 0 && S();
   });
 });
 p.on("before-quit", () => {

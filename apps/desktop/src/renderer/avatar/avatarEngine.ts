@@ -140,8 +140,8 @@ export class AvatarEngine {
     const now = performance.now();
     if (!this.isPaused) {
       this.update(now);
+      this.render(now);
     }
-    this.render(now);
 
     this.animFrameId = requestAnimationFrame(this.loop);
   };

@@ -105,10 +105,10 @@ ipcMain.handle('app:get-sidecar-config', () => {
   };
 });
 
-app.whenReady().then(async () => {
-  // Start supervised sidecar process
-  await supervisor.start();
+app.whenReady().then(() => {
+  // Open kiosk window immediately; start optional sidecar non-blocking in background
   createWindow();
+  void supervisor.start();
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
