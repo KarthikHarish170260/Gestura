@@ -51,8 +51,8 @@ export const PharmacyCameraView: React.FC<PharmacyCameraViewProps> = ({
     topGuesses: [],
   });
 
-  // 900ms inter-sign cooldown gap + 4-of-8 frame hold prevents transitional misfires and duplicate repeats
-  const holdGaterRef = useRef<PharmacyHoldGater>(new PharmacyHoldGater(8, 4, 0.65, 0.45, 900, false, 2200));
+  // 900ms inter-sign cooldown gap + 4-of-5 strict hold window stops transition mix-ups and duplicate repeats
+  const holdGaterRef = useRef<PharmacyHoldGater>(new PharmacyHoldGater(5, 4, 0.70, 0.45, 900, false, 2200));
   const workerRef = useRef<Worker | null>(null);
   const workerBusyRef = useRef<boolean>(false);
   const fallbackHandRef = useRef<HandLandmarker | null>(null);

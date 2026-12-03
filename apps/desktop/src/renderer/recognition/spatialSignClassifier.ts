@@ -423,7 +423,6 @@ export function classifyPharmacySignGesture(
     isNearTemple,
     isNearMouth,
     isNearForehead,
-    isChestCenter,
     isRestingLow,
     twoHandsPresent,
     handsDistance,
@@ -442,189 +441,177 @@ export function classifyPharmacySignGesture(
 
   // 1. WATER: "W" handshape (index, middle, ring extended; pinky curled) anywhere in frame
   if (dom.isWHand || (dom.isIndexExt && dom.isMiddleExt && dom.isRingExt && !dom.isPinkyExt)) {
-    boost('WATER', isNearMouth ? 0.98 : 0.94);
+    boost('WATER', isNearMouth ? 0.98 : 0.95);
   } else if (dom.openCount === 3 && !dom.isPinkyExt && isNearMouth) {
     boost('WATER', 0.91);
   }
 
   // 2. FEVER: Single-hand flat palm centered over forehead / upper face
-  if (!twoHandsPresent && dom.isFlatPalm && isNearForehead && lateralOffset < 0.17) {
-    boost('FEVER', domPalm.y < normNose.y + 0.06 || dom.isHorizontalPalm ? 0.97 : 0.92);
-    boost('HEADACHE', 0.62);
+  if (
+    !twoHandsPresent &&
+    dom.isFlatPalm &&
+    lateralOffset < 0.18 &&
+    (domPalm.y <= normNose.y + 0.05 || (dom.isHorizontalPalm && domPalm.y < avgShoulderY - 0.03))
+  ) {
+    boost('FEVER', 0.97);
+    boost('HEADACHE', 0.60);
   }
 
-  // 3. HELLO: Single-hand open flat palm raised/waving beside head OR held upright in front of shoulder/chest
-  if (!twoHandsPresent && dom.isFlatPalm && domWrist.y < 0.86) {
-    const isWaving = !!(kinematics && kinematics.oscillationX > 0.010);
-    const isLateralHead = domWrist.y < avgShoulderY + 0.18 && lateralOffset >= 0.13;
-    const isUprightNeutralGreeting = !isNearForehead && !isNearMouth && !dom.isHorizontalPalm;
-    if (isWaving || isLateralHead || isUprightNeutralGreeting) {
-      boost('HELLO', isWaving || lateralOffset >= 0.15 ? 0.96 : 0.94);
-    }
-  }
-
-  // 4. THANK-YOU: Single-hand flat open palm centered right at chin / mouth (and not waving laterally)
+  // 3. THANK-YOU: Single-hand flat open palm centered directly at chin / mouth
   if (
     !twoHandsPresent &&
     dom.isFlatPalm &&
     !isNearForehead &&
     isNearMouth &&
-    lateralOffset < 0.15
+    lateralOffset < 0.14 &&
+    !(kinematics && kinematics.oscillationX > 0.012)
   ) {
-    const forwardSweepBoost = kinematics && kinematics.dy > 0.008 ? 0.02 : 0;
-    boost('THANK-YOU', 0.96 + forwardSweepBoost);
+    boost('THANK-YOU', 0.97);
   }
 
-  // 5. HEADACHE: Index finger (or 2 fingers) pointing near temple or forehead
-  if (!twoHandsPresent && (dom.isPointing || dom.isVictory)) {
-    const atNoseTip =
-      Math.abs(domTip.x - normNose.x) < 0.11 &&
-      domTip.y >= normNose.y - 0.02 &&
-      domTip.y <= normMouth.y + 0.05 &&
+  // 4. HELLO: Single-hand upright open flat palm waving, beside head, or in chest/shoulder space
+  if (!twoHandsPresent && dom.isFlatPalm && domWrist.y < 0.86) {
+    const isWaving = !!(kinematics && kinematics.oscillationX > 0.010);
+    const isLateralHead = domWrist.y < avgShoulderY + 0.18 && lateralOffset >= 0.14;
+    const isNeutralOpenGreeting = !isNearForehead && !isNearMouth && !dom.isHorizontalPalm;
+    if (isWaving || isLateralHead || isNeutralOpenGreeting) {
+      boost('HELLO', isWaving || lateralOffset >= 0.14 ? 0.96 : 0.93);
+    }
+  }
+
+  // 5. HEADACHE & 6. ALLERGY (1-hand) & 7. PAIN (1-hand) — Strictly partitioned by vertical height & nose center
+  if (!twoHandsPresent && dom.isPointing) {
+    const onNoseCenter =
+      Math.abs(domTip.x - normNose.x) < 0.09 &&
+      domTip.y >= normNose.y - 0.025 &&
+      domTip.y <= normMouth.y + 0.04 &&
       domWrist.y < avgShoulderY + 0.06;
-    if (!atNoseTip && (isNearForehead || (isNearTemple && domTip.y < avgShoulderY + 0.02))) {
+
+    if (onNoseCenter) {
+      boost('ALLERGY', 0.96);
+    } else if (domTip.y < normMouth.y + 0.03 && domWrist.y < avgShoulderY + 0.08) {
       boost('HEADACHE', 0.96);
-      boost('PAIN', 0.66);
+    } else if (domPalm.y >= avgShoulderY - 0.04 || domWrist.y >= avgShoulderY + 0.02) {
+      boost('PAIN', 0.95);
     }
+  } else if (!twoHandsPresent && dom.isVictory && (isNearForehead || (isNearTemple && domTip.y < avgShoulderY + 0.02))) {
+    boost('HEADACHE', 0.94);
   }
 
-  // 6. ALLERGY: Two-hand (flat arm + index/V scratch) OR 1-hand index raised to touch nose
-  if (
-    !twoHandsPresent &&
-    dom.isPointing &&
-    Math.abs(domTip.x - normNose.x) < 0.12 &&
-    domTip.y >= normNose.y - 0.03 &&
-    domTip.y <= normMouth.y + 0.06 &&
-    domWrist.y < avgShoulderY + 0.06
-  ) {
-    boost('ALLERGY', 0.95);
-    boost('COLD', 0.64);
-  }
-  if (twoHandsPresent && nonDom && handsDistance < 0.42) {
-    const scratchPair =
-      ((dom.isPointing || dom.isVictory) && (nonDom.isFlatPalm || nonDom.isHorizontalPalm)) ||
-      ((nonDom.isPointing || nonDom.isVictory) && (dom.isFlatPalm || dom.isHorizontalPalm));
-    if (scratchPair) {
-      boost('ALLERGY', 0.94);
-      boost('MEDICINE', 0.68);
-    }
-  }
-
-  // 7. PAIN: Two index fingers pointing toward each other OR single index pointing at chest/stomach
-  if (twoHandsPresent && nonDom && dom.isPointing && nonDom.isPointing && handsDistance < 0.55) {
-    boost('PAIN', 0.98);
-  } else if (!twoHandsPresent && dom.isPointing && (domPalm.y >= avgShoulderY - 0.02 || domWrist.y >= avgShoulderY + 0.04)) {
-    if (isChestCenter || Math.abs(domPalm.x - normNose.x) <= 0.24) {
-      boost('PAIN', 0.94);
-    }
-  }
-
-  // 8. COUGH: Single-hand fist or curved C-hand over mouth / chin / throat / upper chest
+  // 8. COUGH: Single-hand closed fist or curved C-hand near mouth / throat / upper chest
   if (
     !twoHandsPresent &&
     (dom.isFist || dom.isCurvedHand) &&
     !dom.isFlatPalm &&
     !dom.isWHand &&
     !dom.isThumbUp &&
-    !dom.isThumbDown
+    !dom.isThumbDown &&
+    !dom.isPointing
   ) {
-    if (isNearMouth || (domPalm.y < avgShoulderY + 0.22 && Math.abs(domPalm.x - normNose.x) < 0.24)) {
-      boost('COUGH', 0.95);
-      boost('COLD', 0.64);
+    if (isNearMouth || (domPalm.y < avgShoulderY + 0.22 && Math.abs(domPalm.x - normNose.x) < 0.25)) {
+      boost('COUGH', 0.96);
+      boost('COLD', 0.60);
     }
   }
 
-  // 9. COLD: Two fists / tightly curled hands shivering in front of chest
-  if (
-    twoHandsPresent &&
-    nonDom &&
-    (dom.isFist || dom.isCurvedHand || dom.openCount <= 1) &&
-    (nonDom.isFist || nonDom.isCurvedHand || nonDom.openCount <= 1) &&
-    !dom.isFlatPalm &&
-    !nonDom.isFlatPalm &&
-    !dom.isPointing &&
-    !nonDom.isPointing &&
-    handsDistance < 0.62
-  ) {
-    const shiverBoost = kinematics && kinematics.speed > 0.012 ? 0.02 : 0;
-    boost('COLD', 0.96 + shiverBoost);
-    boost('COUGH', 0.60);
+  // 9. YES: Clear single-hand Thumbs-Up (never triggers on closed fist)
+  if (!twoHandsPresent && dom.isThumbUp) {
+    boost('YES', 0.97);
   }
 
-  // 10. HELP: Two hands close together: one flat palm + other fist or thumbs-up (symmetric left/right)
-  if (twoHandsPresent && nonDom && handsDistance < 0.45) {
-    const isHelpPair =
-      (nonDom.isFlatPalm && (dom.isFist || dom.isThumbUp)) ||
-      (dom.isFlatPalm && (nonDom.isFist || nonDom.isThumbUp));
-    if (isHelpPair) {
+  // 10. NO: Clear single-hand Thumbs-Down OR explicit index+middle pinch snap away from mouth
+  if (!twoHandsPresent) {
+    if (dom.isThumbDown) {
+      boost('NO', 0.97);
+    } else if (!dom.isFist && !dom.isPointing && dom.isIndexPinch && dom.isMiddlePinch && !isNearMouth) {
+      boost('NO', 0.95);
+    }
+  }
+
+  // 1-Hand MEDICINE: Explicit pill pinch right at mouth
+  if (!twoHandsPresent && !dom.isFist && !dom.isPointing && (dom.isIndexPinch || dom.isMiddlePinch) && isNearMouth) {
+    boost('MEDICINE', 0.94);
+  }
+
+  // =========================================================================
+  // MUTUALLY EXCLUSIVE TWO-HAND PHARMACY SIGNS (Symmetric Left/Right)
+  // =========================================================================
+  if (twoHandsPresent && nonDom && nonDomWrist && handsDistance < 0.60) {
+    // PAIN (2-hand): Both index fingers pointing
+    if (dom.isPointing && nonDom.isPointing) {
+      boost('PAIN', 0.98);
+    }
+
+    // COLD (2-hand): Both hands closed fists / curled
+    const bothCurled =
+      (dom.isFist || dom.isCurvedHand || dom.openCount <= 1) &&
+      (nonDom.isFist || nonDom.isCurvedHand || nonDom.openCount <= 1) &&
+      !dom.isFlatPalm &&
+      !nonDom.isFlatPalm &&
+      !dom.isPointing &&
+      !nonDom.isPointing;
+    if (bothCurled) {
+      const shiverBoost = kinematics && kinematics.speed > 0.012 ? 0.02 : 0;
+      boost('COLD', 0.96 + shiverBoost);
+    }
+
+    // HELP (2-hand): Flat base palm + Fist or Thumbs-Up
+    if (
+      handsDistance < 0.45 &&
+      ((nonDom.isFlatPalm && (dom.isFist || dom.isThumbUp)) ||
+        (dom.isFlatPalm && (nonDom.isFist || nonDom.isThumbUp)))
+    ) {
       boost('HELP', 0.98);
     }
-  }
 
-  // 11. MEDICINE: Flat base palm + non-flat, non-fist, non-pointing tap/pinch (symmetric left/right)
-  if (twoHandsPresent && nonDom && handsDistance < 0.42) {
+    // ALLERGY (2-hand): Flat/horizontal base + Index finger scratching across
+    if (
+      handsDistance < 0.42 &&
+      ((dom.isPointing && (nonDom.isFlatPalm || nonDom.isHorizontalPalm)) ||
+        (nonDom.isPointing && (dom.isFlatPalm || dom.isHorizontalPalm)))
+    ) {
+      boost('ALLERGY', 0.95);
+    }
+
+    // MEDICINE (2-hand): Flat base palm + V-fingers / middle-finger tap / pinch (distinct from 4-finger curved NIGHT!)
     const isMedTap = (base: HandPostureFeatures, active: HandPostureFeatures) =>
       base.isFlatPalm &&
       !active.isFlatPalm &&
       !active.isFist &&
       !active.isThumbUp &&
       !active.isWHand &&
-      !active.isPointing;
-    if (isMedTap(nonDom, dom) || isMedTap(dom, nonDom)) {
-      boost('MEDICINE', 0.96);
-      boost('HELP', 0.64);
+      !active.isPointing &&
+      (active.isVictory ||
+        active.isIndexPinch ||
+        active.isMiddlePinch ||
+        (active.isMiddleExt && !active.isRingExt && !active.isPinkyExt));
+    if (handsDistance < 0.42 && (isMedTap(nonDom, dom) || isMedTap(dom, nonDom))) {
+      boost('MEDICINE', 0.97);
     }
-  }
-  if (!twoHandsPresent && !dom.isFist && (dom.isIndexPinch || dom.isMiddlePinch) && isNearMouth) {
-    boost('MEDICINE', 0.93);
-  }
 
-  // 12. MORNING & 13. NIGHT (symmetric two-hand base + active sun/moon hand)
-  if (twoHandsPresent && nonDom && nonDomWrist && handsDistance < 0.55) {
-    const aOpen = dom.isFlatPalm || dom.isHorizontalPalm || dom.isCurvedHand;
-    const bOpen = nonDom.isFlatPalm || nonDom.isHorizontalPalm || nonDom.isCurvedHand;
-    if (aOpen && bOpen && !dom.isFist && !nonDom.isFist && !dom.isWHand && !nonDom.isWHand) {
+    // MORNING vs NIGHT (2-hand): Both hands open/curved (never fists, pointing, V-tap, or W)
+    const isMorningNightHand = (h: HandPostureFeatures) =>
+      (h.isFlatPalm || h.isHorizontalPalm || h.isCurvedHand) &&
+      !h.isFist &&
+      !h.isPointing &&
+      !h.isVictory &&
+      !h.isWHand &&
+      !h.isThumbUp &&
+      !h.isThumbDown &&
+      !(h.isMiddleExt && !h.isIndexExt);
+
+    if (isMorningNightHand(dom) && isMorningNightHand(nonDom)) {
       const upper = domWrist.y <= nonDomWrist.y ? dom : nonDom;
       const lower = domWrist.y <= nonDomWrist.y ? nonDom : dom;
       const vertGap = lower.wristPos.y - upper.wristPos.y;
       const risingUp = kinematics && kinematics.dy < -0.008;
       const droppingDown = kinematics && kinematics.dy > 0.008;
 
-      if ((upper.isFlatPalm && vertGap > 0.04) || risingUp) {
+      if ((upper.isFlatPalm && vertGap >= 0.05) || risingUp) {
         boost('MORNING', 0.96);
-        boost('NIGHT', 0.62);
-      } else if (handsDistance < 0.42 && (upper.isCurvedHand || lower.isCurvedHand || vertGap <= 0.07 || droppingDown)) {
-        boost('NIGHT', 0.95);
-        boost('MORNING', 0.62);
+      } else if (handsDistance < 0.42 && (vertGap < 0.06 || upper.isCurvedHand || lower.isCurvedHand || droppingDown)) {
+        boost('NIGHT', 0.96);
       }
-    }
-  }
-
-  // 14. YES: Thumbs-up OR nodding fist away from mouth
-  if (!twoHandsPresent) {
-    if (dom.isThumbUp) {
-      boost('YES', 0.97);
-    } else if (dom.isFist && !isNearMouth && domWrist.y < 0.85) {
-      const nodBoost = kinematics && kinematics.oscillationY > 0.010 ? 0.07 : 0;
-      boost('YES', 0.86 + nodBoost);
-    }
-  }
-
-  // 15. NO: Thumbs-down OR index+middle pinch away from mouth (NOT closed fist or pointing!) OR lateral pointing finger
-  if (!twoHandsPresent) {
-    if (dom.isThumbDown) {
-      boost('NO', 0.96);
-    } else if (!dom.isFist && !dom.isPointing && (dom.isIndexPinch || dom.isMiddlePinch) && !isNearMouth) {
-      boost('NO', 0.93);
-    } else if (
-      dom.isPointing &&
-      !isChestCenter &&
-      !isNearForehead &&
-      lateralOffset > 0.18 &&
-      domPalm.y >= avgShoulderY - 0.04
-    ) {
-      const wagBoost = kinematics && kinematics.oscillationX > 0.010 ? 0.04 : 0;
-      boost('NO', 0.89 + wagBoost);
     }
   }
 

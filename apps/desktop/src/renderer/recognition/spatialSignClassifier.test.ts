@@ -453,5 +453,20 @@ describe('Pharmacy-Scoped 15-Sign Classifier Accuracy', () => {
     // Place index tip right on nose (0.50, 0.22)
     noseHand[8] = { x: 0.50, y: 0.22, z: 0 };
     expect(classifyPharmacySignGesture(null, noseHand, pose, false).candidateGloss).toBe('ALLERGY');
+
+    // NIGHT (flat base + curved hand at same wrist height) must NOT mix up with MEDICINE
+    const baseFlat = createMockHand({ x: 0.46, y: 0.54 }, {
+      thumb: true,
+      index: true,
+      middle: true,
+      ring: true,
+      pinky: true,
+    });
+    const curvedRight = createMockHand({ x: 0.50, y: 0.55 }, {});
+    // Slightly open fingers cleanly below full extension (curved C-shape, not fist)
+    for (const tipIdx of [8, 12, 16, 20]) {
+      curvedRight[tipIdx] = { x: curvedRight[tipIdx - 1].x, y: curvedRight[tipIdx - 1].y + 0.015, z: 0 };
+    }
+    expect(classifyPharmacySignGesture(baseFlat, curvedRight, pose, false).candidateGloss).toBe('NIGHT');
   });
 });
